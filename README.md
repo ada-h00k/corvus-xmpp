@@ -16,7 +16,7 @@ One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 | StartTLS, server discovery through SRV records or `--server host:port` | yes |
 | Direct chats and MUC rooms | yes |
 | Public MUC room list and creating rooms | yes, via service discovery (XEP-0045) |
-| Contact requests (`presence type="subscribe"`), accept and decline | yes |
+| Server contact list (roster): load at login, roster pushes, add on chat start and accept, decline | yes |
 | OMEMO 2 (`urn:xmpp:omemo:2`) for direct chats and rooms | yes, via `omemo-rs` |
 | OMEMO 0.3 (`eu.siacs.conversations.axolotl`) | publish, receive in direct chats and rooms, direct send fallback |
 | Attachments (XEP-0363 HTTP Upload, XEP-0447/0448 file sharing, XEP-0454 `aesgcm://`) | yes, encrypted with OMEMO, direct OMEMO 0.3 and confirmed plaintext |
@@ -134,9 +134,12 @@ tell the server to close the session.
   `deleteAttachment` (`id`)
 - envelopes from attachments carry `dataMessage.attachments` entries with
   `id`, `contentType`, `filename`, `size` and optional `width` / `height`
-- incoming messages from unknown senders do not become visible contacts; they
-  are listed as pending message requests (`isHidden: true`) until
-  `acceptContact` or `declineContact`
+- known contacts are kept in the server contact list (roster): the backend
+  loads it at login, applies roster pushes, and adds a direct peer to the
+  roster and subscribes to them when a chat starts (`send`) or a request is
+  accepted (`acceptContact`). Incoming messages and subscription requests
+  from senders that are not in the roster are listed as pending message
+  requests (`isHidden: true`) until `acceptContact` or `declineContact`
 - `listIdentities` returns stored OMEMO device fingerprints (`number` is the
   lower-case bare JID, `uuid` is `xmpp:<jid>`, `fingerprint` is the hex
   identity key, `trustLevel` is `TRUSTED_UNVERIFIED` or `UNTRUSTED`,

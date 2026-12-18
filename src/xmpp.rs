@@ -35,7 +35,9 @@ use tokio::sync::mpsc;
 use xmpp_parsers::iq::Iq;
 use xmpp_parsers::message::{Lang, Message as XmppMessage, MessageType};
 use xmpp_parsers::minidom::Element;
+use xmpp_parsers::ns;
 use xmpp_parsers::presence::{Presence, Type as PresenceType};
+use xmpp_parsers::roster::{Ask, Roster, Subscription};
 
 const REPLENISH_TARGET: u32 = 100;
 const OPK_REFILL_THRESHOLD: u32 = 50;
@@ -122,6 +124,9 @@ impl Session {
     }
 
     async fn after_connected(&mut self, client: &mut Client) -> Result<(), String> {
+        if let Err(e) = fetch_roster(client, self).await {
+            eprintln!("corvus-xmpp: cannot load the contact list: {e}");
+        }
         announce_presence(client).await?;
         publish_identity(client, &self.store, self.own_device_id).await?;
         // Re-join rooms that were open before the stream dropped.
@@ -464,7 +469,11 @@ async fn run_connected(
                     eprintln!("corvus-xmpp: inbound presence: {e}");
                 }
             }
-            Wake::Event(Some(XmppEvent::Stanza(_))) => {}
+            Wake::Event(Some(XmppEvent::Stanza(Stanza::Iq(iq)))) => {
+                if let Err(e) = handle_iq(client, session, iq).await {
+                    eprintln!("corvus-xmpp: inbound iq: {e}");
+                }
+            }
         }
     }
 }
@@ -540,8 +549,12 @@ fn normalize_nick(raw: Option<&str>, own_jid: &BareJid) -> Result<String, String
     Ok(nick)
 }
 
-async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option<Element>, String> {
-    let token = client.send_iq(Some(to), IqRequest::Get(payload)).await;
+async fn iq_request(
+    client: &mut Client,
+    to: Option<Jid>,
+    request: IqRequest,
+) -> Result<Option<Element>, String> {
+    let token = client.send_iq(to, request).await;
     let mut token = Box::pin(token);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -563,6 +576,122 @@ async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option
             }
         }
     }
+}
+
+async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option<Element>, String> {
+    iq_request(client, Some(to), IqRequest::Get(payload)).await
+}
+
+/// Loads the contact list of the account from the server and makes it the
+/// known contact list. Without this, every contact would look like a pending
+/// message request again after a restart.
+async fn fetch_roster(client: &mut Client, session: &mut Session) -> Result<(), String> {
+    let query = Element::from_str("<query xmlns='jabber:iq:roster'/>")
+        .map_err(|e| format!("cannot build the roster query: {e}"))?;
+    let Some(payload) = iq_request(client, None, IqRequest::Get(query)).await? else {
+        return Ok(());
+    };
+    let roster =
+        Roster::try_from(payload).map_err(|e| format!("cannot read the contact list: {e}"))?;
+    if apply_roster(session, &roster) {
+        session.notify("contactsChanged", json!({}));
+    }
+    Ok(())
+}
+
+/// Applies roster items from a roster result or a roster push to the in-memory
+/// contact list. Turns visible contact changes into `true`.
+fn apply_roster(session: &mut Session, roster: &Roster) -> bool {
+    let mut changed = false;
+    for item in &roster.items {
+        let jid = item.jid.to_string().to_lowercase();
+        if jid == session.own_jid_str {
+            continue;
+        }
+        let key = envelope::direct_key(&jid);
+        if item.subscription == Subscription::Remove {
+            let removed_contact = session.contacts.remove(&key).is_some();
+            let removed_pending = session.pending_requests.remove(&key).is_some();
+            if removed_contact || removed_pending {
+                changed = true;
+            }
+            continue;
+        }
+        // An item with no subscription and no outgoing request is not a
+        // confirmed contact. Do not turn an unanswered request into a contact.
+        if item.subscription == Subscription::None && item.ask != Ask::Subscribe {
+            continue;
+        }
+        if session.pending_requests.remove(&key).is_some() {
+            changed = true;
+        }
+        if session.contacts.insert(key, jid.clone()).as_deref() != Some(jid.as_str()) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Adds the contact to the server-side roster (RFC 6121). The server answers
+/// with a roster push and the IQ result.
+async fn add_roster_item(client: &mut Client, jid_str: &str) -> Result<(), String> {
+    let jid: BareJid = jid_str
+        .parse()
+        .map_err(|e| format!("not a valid Jabber ID {jid_str:?}: {e}"))?;
+    let query = Element::from_str(&format!(
+        "<query xmlns='jabber:iq:roster'><item jid='{}'/></query>",
+        attachments::xml_escape_attr(jid.as_str())
+    ))
+    .map_err(|e| format!("cannot build the roster item: {e}"))?;
+    iq_request(client, None, IqRequest::Set(query)).await?;
+    Ok(())
+}
+
+/// Makes a direct peer a confirmed contact: adds the item to the server roster
+/// and subscribes to the peer's presence. Errors are logged and do not fail
+/// the message that was already sent.
+async fn ensure_contact(client: &mut Client, session: &mut Session, jid_str: &str) {
+    let key = envelope::direct_key(jid_str);
+    let known = session.contacts.contains_key(&key);
+    if !known {
+        if let Err(e) = add_roster_item(client, jid_str).await {
+            eprintln!("corvus-xmpp: cannot add {jid_str} to the contact list: {e}");
+        }
+        if let Ok(jid) = jid_str.parse::<BareJid>() {
+            if let Err(e) = client
+                .send_stanza(Presence::subscribe().with_to(Jid::from(jid)).into())
+                .await
+            {
+                eprintln!("corvus-xmpp: cannot subscribe to {jid_str}: {e}");
+            }
+        }
+    }
+    let was_pending = session.pending_requests.remove(&key).is_some();
+    let changed = session.contacts.insert(key, jid_str.to_owned()).as_deref() != Some(jid_str);
+    if changed || was_pending {
+        session.notify("contactsChanged", json!({}));
+    }
+}
+
+async fn handle_iq(client: &mut Client, session: &mut Session, iq: Iq) -> Result<(), String> {
+    if let Iq::Set {
+        from, id, payload, ..
+    } = iq
+    {
+        if payload.name() == "query" && payload.ns() == ns::ROSTER {
+            let roster = Roster::try_from(payload)
+                .map_err(|e| format!("cannot read the contact list push: {e}"))?;
+            if apply_roster(session, &roster) {
+                session.notify("contactsChanged", json!({}));
+            }
+            let to = from.unwrap_or_else(|| Jid::from(session.own_jid.clone()));
+            client
+                .send_stanza(Iq::empty_result(to, id).into())
+                .await
+                .map_err(|e| format!("cannot answer the contact list push: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn disco_query(ns: &str) -> Result<Element, String> {
@@ -1842,9 +1971,7 @@ async fn handle_send(
                 send_direct(client, session, &peer, text, allow_plaintext, Some(path)).await?;
             }
         }
-        session
-            .contacts
-            .insert(envelope::direct_key(&peer_str), peer_str);
+        ensure_contact(client, session, &peer_str).await;
     }
     Ok(json!({"timestamp": envelope::now_ms()}))
 }
@@ -1938,6 +2065,9 @@ async fn handle_rpc(
                 .parse()
                 .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
             let key = envelope::direct_key(&jid_str);
+            add_roster_item(client, &jid_str)
+                .await
+                .map_err(|e| format!("cannot add the contact {jid} to the roster: {e}"))?;
             session.pending_requests.remove(&key);
             session.contacts.insert(key, jid_str);
             client
@@ -3355,6 +3485,67 @@ mod tests {
         assert!(!session.pending_requests.contains_key(&key));
         let listed = contacts_json(&session);
         assert_eq!(listed[0]["isHidden"], json!(false));
+    }
+
+    #[test]
+    fn roster_items_are_loaded_as_contacts_and_not_requests() {
+        let store = Store::open_in_memory().expect("store");
+        let (out, _rx) = mpsc::unbounded_channel();
+        let mut session = Session {
+            account: "bob@example.org".into(),
+            own_jid: "bob@example.org".parse().expect("own jid"),
+            own_jid_str: "bob@example.org".into(),
+            own_device_id: 1,
+            store,
+            rooms: HashMap::new(),
+            room_names: HashMap::new(),
+            contacts: HashMap::new(),
+            pending_requests: HashMap::new(),
+            upload_service: None,
+            muc_service: None,
+            out,
+        };
+        let alice_key = envelope::direct_key("alice@example.org");
+        let bob_key = envelope::direct_key("carol@example.org");
+        session
+            .pending_requests
+            .insert(alice_key.clone(), "alice@example.org".into());
+        let roster = Roster::try_from(
+            Element::from_str(
+                "<query xmlns='jabber:iq:roster'>\
+                 <item jid='Alice@Example.org' subscription='both'/>\
+                 <item jid='carol@example.org' subscription='none' ask='subscribe'/>\
+                 <item jid='dave@example.org' subscription='none'/>\
+                 </query>",
+            )
+            .expect("roster xml"),
+        )
+        .expect("roster");
+        assert!(apply_roster(&mut session, &roster));
+        assert!(session.contacts.contains_key(&alice_key));
+        assert!(session.contacts.contains_key(&bob_key));
+        assert!(session.pending_requests.is_empty());
+        // An item without subscription and without an outgoing request does
+        // not become a visible contact.
+        assert!(!session
+            .contacts
+            .contains_key(&envelope::direct_key("dave@example.org")));
+        let rows = contacts_json(&session);
+        let rows = rows.as_array().expect("contact rows");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["isHidden"] == json!(false)));
+
+        // A roster push with subscription='remove' removes the contact.
+        let remove = Roster::try_from(
+            Element::from_str(
+                "<query xmlns='jabber:iq:roster'><item jid='alice@example.org' subscription='remove'/></query>",
+            )
+            .expect("roster xml"),
+        )
+        .expect("roster");
+        assert!(apply_roster(&mut session, &remove));
+        assert!(!session.contacts.contains_key(&alice_key));
+        assert!(session.contacts.contains_key(&bob_key));
     }
 
     #[test]

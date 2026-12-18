@@ -53,9 +53,12 @@ and `corvus-irc` (IRC). Read [README.md](README.md) first.
   `encrypted` (true for OMEMO, false for plaintext) and `dataMessage` with
   `timestamp`, `message` and `groupInfo`. Unknown fields remain ignored by
   Corvus.
-- Unknown direct senders are pending requests (`isHidden: true` in
-  `listContacts`), never silently accepted contacts. OMEMO 2 SCE envelopes must
-  name the same sender as the XMPP stanza.
+- Known contacts are the server roster entries. The backend loads the roster
+  at login, applies roster pushes, and adds a direct peer to the roster with
+  `presence subscribe` on `send` and `acceptContact`. Unknown direct senders
+  are pending requests (`isHidden: true` in `listContacts`), never silently
+  accepted contacts. OMEMO 2 SCE envelopes must name the same sender as the
+  XMPP stanza.
 - `listIdentities` exposes stored device fingerprints (`number`, `uuid`,
   `fingerprint`, `trustLevel`, `addedTimestamp`). `safetyNumber` is empty.
 - `send` without `allowPlaintext: true` tries OMEMO first and fails with
