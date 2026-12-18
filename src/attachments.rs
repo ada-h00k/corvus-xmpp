@@ -119,6 +119,14 @@ pub struct UploadSlot {
 pub struct DiscoInfo {
     pub upload: bool,
     pub max_file_size: Option<u64>,
+    pub conference: bool,
+}
+
+/// One item of a disco#items answer, as a MUC service lists its rooms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoRoom {
+    pub jid: String,
+    pub name: String,
 }
 
 // --------------------------------------------------------------------- crypto
@@ -906,6 +914,12 @@ pub fn parse_disco_info(xml: &str) -> Result<DiscoInfo, String> {
             && child.ns().as_str() == NS_DISCO_INFO
             && child.attr("var") == Some(NS_UPLOAD)
     });
+    let conference = element.children().any(|child| {
+        child.name() == "identity"
+            && child.ns().as_str() == NS_DISCO_INFO
+            && child.attr("category") == Some("conference")
+            && child.attr("type") == Some("text")
+    });
     let mut max_file_size = None;
     for form in element.children() {
         if form.name() != "x" || form.ns().as_str() != NS_XDATA {
@@ -925,6 +939,7 @@ pub fn parse_disco_info(xml: &str) -> Result<DiscoInfo, String> {
     Ok(DiscoInfo {
         upload,
         max_file_size,
+        conference,
     })
 }
 
@@ -938,6 +953,29 @@ pub fn parse_disco_items(xml: &str) -> Result<Vec<String>, String> {
         .filter(|child| child.name() == "item" && child.ns().as_str() == NS_DISCO_ITEMS)
         .filter_map(|child| child.attr("jid").map(str::trim).map(str::to_owned))
         .filter(|jid| !jid.is_empty())
+        .collect())
+}
+
+/// Parses a disco#items answer from a MUC service into room JIDs and names.
+pub fn parse_disco_rooms(xml: &str) -> Result<Vec<DiscoRoom>, String> {
+    let element = Element::from_str(xml).map_err(|e| format!("invalid disco#items: {e}"))?;
+    if element.name() != "query" || element.ns().as_str() != NS_DISCO_ITEMS {
+        return Err("not a disco#items query".into());
+    }
+    Ok(element
+        .children()
+        .filter(|child| child.name() == "item" && child.ns().as_str() == NS_DISCO_ITEMS)
+        .filter_map(|child| {
+            let jid = child
+                .attr("jid")
+                .map(str::trim)
+                .filter(|jid| !jid.is_empty())?;
+            let name = child.attr("name").map(str::trim).unwrap_or("").to_owned();
+            Some(DiscoRoom {
+                jid: jid.to_owned(),
+                name,
+            })
+        })
         .collect())
 }
 
@@ -1385,6 +1423,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(items, vec!["upload.example.org".to_string()]);
+
+        let rooms = parse_disco_rooms(
+            "<query xmlns='http://jabber.org/protocol/disco#items'>\
+             <item jid='chat@conference.example.org' name='Chat'/>\
+             <item jid='news@conference.example.org'/></query>",
+        )
+        .unwrap();
+        assert_eq!(
+            rooms,
+            vec![
+                DiscoRoom {
+                    jid: "chat@conference.example.org".into(),
+                    name: "Chat".into(),
+                },
+                DiscoRoom {
+                    jid: "news@conference.example.org".into(),
+                    name: String::new(),
+                }
+            ]
+        );
+        let conference = parse_disco_info(
+            "<query xmlns='http://jabber.org/protocol/disco#info'>\
+             <identity category='conference' type='text' name='Conference'/>\
+             </query>",
+        )
+        .unwrap();
+        assert!(conference.conference);
 
         let slot = parse_slot_xml(
             "<slot xmlns='urn:xmpp:http:upload:0'>\

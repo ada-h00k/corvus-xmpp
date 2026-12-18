@@ -15,6 +15,7 @@ One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 | One account per bare JID, config survives restarts | yes |
 | StartTLS, server discovery through SRV records or `--server host:port` | yes |
 | Direct chats and MUC rooms | yes |
+| Public MUC room list and creating rooms | yes, via service discovery (XEP-0045) |
 | Contact requests (`presence type="subscribe"`), accept and decline | yes |
 | OMEMO 2 (`urn:xmpp:omemo:2`) for direct chats and rooms | yes, via `omemo-rs` |
 | OMEMO 0.3 (`eu.siacs.conversations.axolotl`) | publish, receive in direct chats and rooms, direct send fallback |
@@ -109,7 +110,9 @@ tell the server to close the session.
 - methods: `send` (optional `message` and `attachments` list of file paths,
   optional `allowPlaintext`), `listGroups`, `listContacts`, `acceptContact` /
   `declineContact` (pending requests are listed by `listContacts` with
-  `isHidden: true`), `joinRoom` / `createRoom` (optional `nick`), `leaveRoom`,
+  `isHidden: true`), `listPublicRooms` (rooms of the server's MUC service),
+  `joinRoom` (`roomId`, optional `nick` and `name`), `createRoom` (`name`,
+  optional `topic` and `nick`), `leaveRoom`,
   `getProfile`, `getAvatar`, `listIdentities`, `getAttachment` /
   `downloadAttachment` (`id`, returns `{"data": "<base64>"}`),
   `deleteAttachment` (`id`)

@@ -32,6 +32,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use xmpp_parsers::iq::Iq;
 use xmpp_parsers::message::{Lang, Message as XmppMessage, MessageType};
 use xmpp_parsers::minidom::Element;
 use xmpp_parsers::presence::{Presence, Type as PresenceType};
@@ -67,9 +68,11 @@ struct Session {
     own_device_id: u32,
     store: Store,
     rooms: HashMap<BareJid, MucRoom>,
+    room_names: HashMap<BareJid, String>,
     contacts: HashMap<String, String>,
     pending_requests: HashMap<String, String>,
     upload_service: Option<UploadService>,
+    muc_service: Option<BareJid>,
     out: mpsc::UnboundedSender<Value>,
 }
 
@@ -344,9 +347,11 @@ pub async fn serve(account: &str) -> Result<(), String> {
         own_device_id,
         store,
         rooms: HashMap::new(),
+        room_names: HashMap::new(),
         contacts: HashMap::new(),
         pending_requests: HashMap::new(),
         upload_service: None,
+        muc_service: None,
         out: out_tx.clone(),
     };
 
@@ -538,6 +543,7 @@ fn normalize_nick(raw: Option<&str>, own_jid: &BareJid) -> Result<String, String
 async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option<Element>, String> {
     let token = client.send_iq(Some(to), IqRequest::Get(payload)).await;
     let mut token = Box::pin(token);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         tokio::select! {
             biased;
@@ -552,6 +558,9 @@ async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option
                 Some(_) => continue,
                 None => return Err("the stream ended while waiting for an answer".into()),
             },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err("the server did not answer the request".into());
+            }
         }
     }
 }
@@ -640,6 +649,318 @@ async fn upload_service(
     }
     Err(last_error
         .unwrap_or_else(|| "the XMPP server offers no HTTP file upload (XEP-0363)".into()))
+}
+
+/// Finds the group chat (MUC) service of the server. The server domain itself
+/// or one of its disco#items components can be the service; the result is
+/// cached for the connection.
+async fn muc_service(client: &mut Client, session: &mut Session) -> Result<BareJid, String> {
+    if let Some(service) = &session.muc_service {
+        return Ok(service.clone());
+    }
+    let domain = session.own_jid.domain().to_string();
+    let domain_jid: Jid = domain
+        .parse()
+        .map_err(|e| format!("not a valid server domain {domain:?}: {e}"))?;
+    let info_query = disco_query(attachments::NS_DISCO_INFO)?;
+    match iq_get(client, domain_jid.clone(), info_query).await {
+        Ok(Some(payload)) => {
+            if attachments::parse_disco_info(&String::from(&payload))
+                .map(|info| info.conference)
+                .unwrap_or(false)
+            {
+                let service: BareJid = domain
+                    .parse()
+                    .map_err(|e| format!("not a valid group chat service {domain:?}: {e}"))?;
+                session.muc_service = Some(service.clone());
+                return Ok(service);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("corvus-xmpp: cannot query the server info: {error}"),
+    }
+    let items_query = disco_query(attachments::NS_DISCO_ITEMS)?;
+    match iq_get(client, domain_jid, items_query).await {
+        Ok(Some(payload)) => {
+            if let Ok(items) = attachments::parse_disco_rooms(&String::from(&payload)) {
+                for item in items.into_iter().take(32) {
+                    let Ok(jid) = item.jid.parse::<Jid>() else {
+                        continue;
+                    };
+                    let query = disco_query(attachments::NS_DISCO_INFO)?;
+                    match iq_get(client, jid, query).await {
+                        Ok(Some(payload)) => {
+                            if attachments::parse_disco_info(&String::from(&payload))
+                                .map(|info| info.conference)
+                                .unwrap_or(false)
+                            {
+                                if let Ok(service) = item.jid.parse::<BareJid>() {
+                                    session.muc_service = Some(service.clone());
+                                    return Ok(service);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "corvus-xmpp: cannot query the component {}: {error}",
+                                item.jid
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("corvus-xmpp: cannot list the server components: {error}"),
+    }
+    // Many servers use the conventional conference.<domain> name even when
+    // their component list is not readable.
+    let fallback = format!("conference.{domain}");
+    if let Ok(jid) = fallback.parse::<Jid>() {
+        let query = disco_query(attachments::NS_DISCO_INFO)?;
+        if let Ok(Some(payload)) = iq_get(client, jid, query).await {
+            if attachments::parse_disco_info(&String::from(&payload))
+                .map(|info| info.conference)
+                .unwrap_or(false)
+            {
+                let service: BareJid = fallback
+                    .parse()
+                    .map_err(|e| format!("not a valid group chat service {fallback:?}: {e}"))?;
+                session.muc_service = Some(service.clone());
+                return Ok(service);
+            }
+        }
+    }
+    Err("the XMPP server offers no group chat service (MUC)".into())
+}
+
+/// Returns the public rooms of the server's MUC service (XEP-0045 §6.1).
+async fn list_public_rooms(client: &mut Client, session: &mut Session) -> Result<Value, String> {
+    let service = muc_service(client, session).await?;
+    let query = disco_query(attachments::NS_DISCO_ITEMS)?;
+    let payload = iq_get(client, Jid::from(service), query)
+        .await?
+        .ok_or("the group chat service sent no room list")?;
+    let items = attachments::parse_disco_rooms(&String::from(&payload))?;
+    let mut rooms: Vec<Value> = Vec::new();
+    for item in items.into_iter().take(1000) {
+        let Ok(room) = item.jid.parse::<BareJid>() else {
+            continue;
+        };
+        let local = room
+            .as_str()
+            .split_once('@')
+            .map(|(local, _)| local)
+            .unwrap_or(room.as_str());
+        let name = if item.name.trim().is_empty() {
+            local.to_owned()
+        } else {
+            item.name.trim().to_owned()
+        };
+        let joined = session.rooms.contains_key(&room)
+            || session
+                .rooms
+                .keys()
+                .any(|known| known.to_string().eq_ignore_ascii_case(room.as_str()));
+        rooms.push(json!({
+            "roomId": room.to_string(),
+            "name": name,
+            "joined": joined,
+        }));
+    }
+    rooms.sort_by(|a, b| {
+        let a_name = a["name"].as_str().unwrap_or("").to_lowercase();
+        let b_name = b["name"].as_str().unwrap_or("").to_lowercase();
+        a_name
+            .cmp(&b_name)
+            .then_with(|| a["roomId"].as_str().cmp(&b["roomId"].as_str()))
+    });
+    Ok(json!({"rooms": rooms}))
+}
+
+/// Turns a group name into a room localpart (a-z, 0-9 and '-').
+fn room_localpart(name: &str) -> String {
+    let mut text = String::new();
+    for ch in name.trim().chars() {
+        match ch {
+            'ä' | 'Ä' => text.push_str("ae"),
+            'ö' | 'Ö' => text.push_str("oe"),
+            'ü' | 'Ü' => text.push_str("ue"),
+            'ß' => text.push_str("ss"),
+            other => text.push(other),
+        }
+    }
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in text.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if slug.len() >= 48 {
+                break;
+            }
+            slug.push(ch);
+            dash = false;
+        } else if !slug.is_empty() && !dash && slug.len() < 48 {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "group".to_owned()
+    } else {
+        slug
+    }
+}
+
+async fn room_exists(client: &mut Client, room: &BareJid) -> bool {
+    let Ok(query) = disco_query(attachments::NS_DISCO_INFO) else {
+        return false;
+    };
+    matches!(
+        iq_get(client, Jid::from(room.clone()), query).await,
+        Ok(Some(_))
+    )
+}
+
+/// Submits the instant-room configuration with the room name and topic.
+async fn configure_created_room(
+    client: &mut Client,
+    room: &BareJid,
+    name: &str,
+    topic: &str,
+) -> Result<(), String> {
+    let mut xml = String::from(
+        "<query xmlns='http://jabber.org/protocol/muc#owner'>\
+         <x xmlns='jabber:x:data' type='submit'>\
+         <field var='FORM_TYPE'><value>http://jabber.org/protocol/muc#roomconfig</value></field>\
+         <field var='muc#roomconfig_whois'><value>anyone</value></field>",
+    );
+    if !name.trim().is_empty() {
+        xml.push_str(&format!(
+            "<field var='muc#roomconfig_roomname'><value>{}</value></field>",
+            attachments::xml_escape_text(name.trim())
+        ));
+    }
+    if !topic.trim().is_empty() {
+        xml.push_str(&format!(
+            "<field var='muc#roomconfig_roomdesc'><value>{}</value></field>",
+            attachments::xml_escape_text(topic.trim())
+        ));
+    }
+    xml.push_str("</x></query>");
+    let payload =
+        Element::from_str(&xml).map_err(|e| format!("cannot build the room config: {e}"))?;
+    let iq = Iq::Set {
+        from: None,
+        to: Some(Jid::from(room.clone())),
+        id: "muc-create-config".to_owned(),
+        payload,
+    };
+    client
+        .send_stanza(iq.into())
+        .await
+        .map_err(|e| format!("cannot configure {room}: {e}"))?;
+    Ok(())
+}
+
+async fn join_room(
+    client: &mut Client,
+    session: &mut Session,
+    params: &Value,
+) -> Result<Value, String> {
+    let raw = param(params, &["roomId", "room"]).ok_or("no room given")?;
+    let room = parse_room(raw)?;
+    let mut name = param(params, &["name", "roomName"])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if session.rooms.contains_key(&room) {
+        if let Some(name) = name.take() {
+            session.room_names.entry(room.clone()).or_insert(name);
+        }
+        return Ok(json!({"roomId": room.to_string()}));
+    }
+    let nick = normalize_nick(params.get("nick").and_then(Value::as_str), &session.own_jid)?;
+    let muc = MucRoom::new(room.clone(), nick);
+    muc.send_join(client)
+        .await
+        .map_err(|e| format!("cannot join {room}: {e}"))?;
+    if let Some(name) = name {
+        session.room_names.insert(room.clone(), name);
+    }
+    session.rooms.insert(room.clone(), muc);
+    session.notify_rooms_changed();
+    Ok(json!({"roomId": room.to_string()}))
+}
+
+async fn create_room(
+    client: &mut Client,
+    session: &mut Session,
+    params: &Value,
+) -> Result<Value, String> {
+    let raw_id = param(params, &["roomId", "room"])
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let raw_name = param(params, &["name", "roomName"])
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let service = muc_service(client, session).await?;
+    let room = if let Some(id) = raw_id {
+        if id.contains('@') {
+            parse_room(id)?
+        } else {
+            let local = room_localpart(id.strip_prefix("g:").unwrap_or(id));
+            format!("{local}@{service}")
+                .parse::<BareJid>()
+                .map_err(|e| format!("not a valid room JID {local}@{service}: {e}"))?
+        }
+    } else if let Some(name) = raw_name {
+        let local = room_localpart(name);
+        let mut room = format!("{local}@{service}")
+            .parse::<BareJid>()
+            .map_err(|e| format!("not a valid room JID {local}@{service}: {e}"))?;
+        for n in 2..=50 {
+            if !room_exists(client, &room).await {
+                break;
+            }
+            let candidate = format!("{local}-{n}");
+            room = format!("{candidate}@{service}")
+                .parse::<BareJid>()
+                .map_err(|e| format!("not a valid room JID {candidate}@{service}: {e}"))?;
+        }
+        room
+    } else {
+        return Err("no group name given".into());
+    };
+    let display_name = raw_name.map(str::to_owned).unwrap_or_else(|| {
+        room.as_str()
+            .split_once('@')
+            .map(|(local, _)| local.to_owned())
+            .unwrap_or_else(|| room.to_string())
+    });
+    let topic = params
+        .get("topic")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if session.rooms.contains_key(&room) {
+        session
+            .room_names
+            .entry(room.clone())
+            .or_insert_with(|| display_name.clone());
+        return Ok(json!({"roomId": room.to_string()}));
+    }
+    let nick = normalize_nick(params.get("nick").and_then(Value::as_str), &session.own_jid)?;
+    let muc = MucRoom::new(room.clone(), nick);
+    muc.send_join(client)
+        .await
+        .map_err(|e| format!("cannot create {room}: {e}"))?;
+    configure_created_room(client, &room, &display_name, topic).await?;
+    session.room_names.insert(room.clone(), display_name);
+    session.rooms.insert(room.clone(), muc);
+    session.notify_rooms_changed();
+    Ok(json!({"roomId": room.to_string()}))
 }
 
 async fn request_upload_slot(
@@ -1487,36 +1808,19 @@ async fn handle_rpc(
         "send" => handle_send(client, session, params).await,
         "getAttachment" | "downloadAttachment" => handle_get_attachment(session, params).await,
         "deleteAttachment" => handle_delete_attachment(session, params),
-        "joinRoom" | "createRoom" => {
-            let raw = param(params, &["roomId", "room", "name"]).ok_or("no room given")?;
-            let room = parse_room(raw)?;
-            let nick_raw = params.get("nick").and_then(Value::as_str);
-            if session.rooms.contains_key(&room) {
-                return Ok(json!({"roomId": room.to_string()}));
-            }
-            let nick = normalize_nick(nick_raw, &session.own_jid)?;
-            let muc = MucRoom::new(room.clone(), nick);
-            muc.send_join(client)
-                .await
-                .map_err(|e| format!("cannot join {room}: {e}"))?;
-            if request.method == "createRoom" {
-                if let Err(e) = muc.accept_default_config(client).await {
-                    eprintln!("corvus-xmpp: cannot accept the default room config for {room}: {e}");
-                }
-            }
-            session.rooms.insert(room.clone(), muc);
-            session.notify_rooms_changed();
-            Ok(json!({"roomId": room.to_string()}))
-        }
+        "joinRoom" => join_room(client, session, params).await,
+        "createRoom" => create_room(client, session, params).await,
         "leaveRoom" => {
             let raw = param(params, &["roomId", "room"]).ok_or("no room given")?;
             let room = parse_room(raw)?;
             if let Some(muc) = session.rooms.remove(&room) {
                 let _ = muc.send_leave(client).await;
+                session.room_names.remove(&room);
                 session.notify_rooms_changed();
             }
             Ok(json!({}))
         }
+        "listPublicRooms" | "listRooms" => list_public_rooms(client, session).await,
         "listGroups" => {
             let mut groups: Vec<Value> = Vec::new();
             for (room, muc) in &session.rooms {
@@ -1526,8 +1830,17 @@ async fn handle_rpc(
                     .values()
                     .map(|occupant| {
                         let real = occupant.real_jid.as_ref().map(|jid| jid.to_string());
-                        let uuid =
-                            envelope::occupant_key(&room_str, &occupant.nick, real.as_deref());
+                        // Our own occupant is shown by the GUI separately. Use the
+                        // bare JID as its key so the GUI recognises and skips it.
+                        let is_self = occupant.nick == muc.our_nick
+                            || real
+                                .as_deref()
+                                .is_some_and(|jid| jid.eq_ignore_ascii_case(&session.own_jid_str));
+                        let uuid = if is_self {
+                            session.own_jid_str.clone()
+                        } else {
+                            envelope::occupant_key(&room_str, &occupant.nick, real.as_deref())
+                        };
                         json!({
                             "number": "",
                             "uuid": uuid,
@@ -1542,9 +1855,14 @@ async fn handle_rpc(
                         .unwrap_or("")
                         .cmp(b["name"].as_str().unwrap_or(""))
                 });
+                let room_name = session
+                    .room_names
+                    .get(room)
+                    .cloned()
+                    .unwrap_or_else(|| room_str.clone());
                 groups.push(json!({
                     "id": room_str,
-                    "name": room_str,
+                    "name": room_name,
                     "description": "",
                     "isMember": true,
                     "isBlocked": false,
@@ -2043,6 +2361,11 @@ async fn handle_room_message(
     }
     let real_str = real_jid.as_ref().map(|jid| jid.to_string().to_lowercase());
     let sender_key = envelope::occupant_key(&room_str, &nick, real_str.as_deref());
+    let room_name = session
+        .room_names
+        .get(&room_bare)
+        .cloned()
+        .unwrap_or_else(|| room_str.clone());
 
     match parse_encrypted_message(message) {
         Ok(Some((_, EncryptedAny::Twomemo(encrypted)))) => {
@@ -2139,7 +2462,7 @@ async fn handle_room_message(
             session.notify_content(
                 Some(envelope::Group {
                     id: room_str.clone(),
-                    name: room_str,
+                    name: room_name.clone(),
                 }),
                 nick,
                 sender_key,
@@ -2163,7 +2486,7 @@ async fn handle_room_message(
             session.notify_content(
                 Some(envelope::Group {
                     id: room_str.clone(),
-                    name: room_str,
+                    name: room_name.clone(),
                 }),
                 nick,
                 sender_key,
@@ -2177,7 +2500,7 @@ async fn handle_room_message(
             session.notify_content(
                 Some(envelope::Group {
                     id: room_str.clone(),
-                    name: room_str,
+                    name: room_name.clone(),
                 }),
                 nick,
                 sender_key,
@@ -2296,6 +2619,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn room_names_become_valid_localparts() {
+        assert_eq!(room_localpart("Team Chat"), "team-chat");
+        assert_eq!(room_localpart("Ärzte & Freunde"), "aerzte-freunde");
+        assert_eq!(room_localpart("  ???  "), "group");
+        assert_eq!(room_localpart("Straße"), "strasse");
+    }
+
+    #[test]
     fn subscription_requests_are_listed_as_hidden_contacts() {
         let store = Store::open_in_memory().expect("store");
         let (out, _rx) = mpsc::unbounded_channel();
@@ -2306,9 +2637,11 @@ mod tests {
             own_device_id: 1,
             store,
             rooms: HashMap::new(),
+            room_names: HashMap::new(),
             contacts: HashMap::new(),
             pending_requests: HashMap::new(),
             upload_service: None,
+            muc_service: None,
             out,
         };
         let from: Jid = "alice@example.org/phone".parse().expect("sender jid");
