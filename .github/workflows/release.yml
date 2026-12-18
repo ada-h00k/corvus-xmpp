@@ -32,11 +32,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact: corvus-xmpp-linux-x86_64
             file: corvus-xmpp
-          - name: Windows x86_64
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            artifact: corvus-xmpp-windows-x86_64
-            file: corvus-xmpp.exe
           - name: macOS arm64
             runner: macos-15
             target: aarch64-apple-darwin
@@ -53,38 +48,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Set up MSVC
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
-        with:
-          arch: x64
-
-      # Git for Windows ships GNU "link.exe" (usr\bin), which shadows the MSVC
-      # linker in bash steps and breaks Rust links.
-      - name: Remove GNU link.exe
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $gnu = 'C:\Program Files\Git\usr\bin\link.exe'
-          if (Test-Path $gnu) { Remove-Item $gnu -Force }
-          (Get-Command link.exe -All).Source
-
-      # aws-lc-rs assembles its crypto code with NASM on Windows.
-      - name: Install NASM
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm -y --no-progress
-            $nasmDir = 'C:\Program Files\NASM'
-            if (-not (Test-Path (Join-Path $nasmDir 'nasm.exe'))) {
-              throw 'NASM was not installed'
-            }
-            $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-            $env:Path = "$nasmDir;$env:Path"
-          }
-          nasm -v
 
       - name: Build
         shell: bash
@@ -144,10 +107,6 @@ jobs:
           cp artifacts/corvus-xmpp-macos-arm64/corvus-xmpp stage/macos/corvus-xmpp
           chmod 755 stage/macos/corvus-xmpp
           tar -C stage/macos -czf "dist/corvus-xmpp-${version}-macos-arm64.tar.gz" corvus-xmpp
-
-          mkdir -p stage/windows
-          cp artifacts/corvus-xmpp-windows-x86_64/corvus-xmpp.exe stage/windows/corvus-xmpp.exe
-          (cd stage/windows && zip -9 "../../dist/corvus-xmpp-${version}-windows-x86_64.zip" corvus-xmpp.exe)
 
           (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum) > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
