@@ -1,0 +1,107 @@
+# corvus-xmpp
+
+The XMPP backend for [Corvus](https://github.com/ada-h00k/Corvus) with OMEMO 2
+and OMEMO 0.3 interoperability. It is a separate Rust program: Corvus starts it and talks to it over
+the same JSON-RPC line protocol it uses for `corvus-cli` (Signal),
+`corvus-matrix` (Matrix) and `corvus-irc` (IRC).
+
+One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
+`jsonRpc` process per account.
+
+## What works in 1.0
+
+| Area | State |
+| --- | --- |
+| One account per bare JID, config survives restarts | yes |
+| StartTLS, server discovery through SRV records or `--server host:port` | yes |
+| Direct chats and MUC rooms | yes |
+| Contact requests (`presence type="subscribe"`), accept and decline | yes |
+| OMEMO 2 (`urn:xmpp:omemo:2`) for direct chats and rooms | yes, via `omemo-rs` |
+| OMEMO 0.3 (`eu.siacs.conversations.axolotl`) | publish, receive in direct chats and rooms, direct send fallback |
+| Plaintext send only with explicit permission | yes |
+| Reconnect with backoff and re-join of rooms | yes |
+| Attachments, reactions, edits, receipts, typing, polls, avatars | no |
+| History from before the backend was started | no |
+
+A feature Corvus asks for that is not in the list above is answered with an
+error, not with a silent no-op.
+
+## Encryption and plaintext
+
+Outgoing messages are always encrypted with OMEMO 2 when at least one usable
+OMEMO 2 device exists. If the contact only publishes OMEMO 0.3 devices, the
+backend uses OMEMO 0.3 for direct chats. If no usable device exists (for
+example, the contact has no OMEMO device or has not published keys), `send`
+refuses the message with an error that starts with:
+
+```
+plaintext confirmation required: <reason>
+```
+
+Corvus shows this reason and asks the user. Only after the user confirms does
+Corvus retry the same send with `allowPlaintext: true`. With
+`allowPlaintext: true` the backend still sends encrypted if OMEMO is possible.
+A per-account setting in Corvus ("Never send unencrypted") suppresses the
+confirmation question and refuses unencrypted sends completely.
+
+## Build
+
+```sh
+cargo build --release --locked
+# -> target/release/corvus-xmpp
+```
+
+Rust 1.85 or newer.
+
+The `omemo-rs` crates are vendored under `vendor/omemo-rs` from rev
+`125e8a0ac3817a646ff8981bc4ab7fb182b333fa` with a fix for the OMEMO 2
+associated-data order used by QXmpp/libomemo-c and python-twomemo.
+
+## Use
+
+1. Put `corvus-xmpp` somewhere on your `PATH`, or choose its path in Corvus.
+2. Log in an account:
+
+   ```sh
+   CORVUS_XMPP_PASSWORD=secret corvus-xmpp login --jid alice@example.org
+   ```
+
+   Optional: `--server host:port` skips SRV discovery and connects to that
+   server directly. Corvus passes the password in the environment, never on
+   the command line.
+
+3. In Corvus: **Accounts → XMPP → Add account …**.
+
+Accounts live under `$CORVUS_XMPP_DATA_DIR`, else
+`$XDG_DATA_HOME/corvus-xmpp/accounts/<hash>/`, with `0600` permissions for the
+config and `0700` for the directories. The OMEMO store is `omemo.sqlite` in
+the same directory.
+
+`corvus-xmpp logout -a <account>` removes the local account data. It does not
+tell the server to close the session.
+
+## Protocol
+
+`corvus-xmpp` implements the `corvus-cli` backend contract:
+
+- `--version`, `describe`, `login`, `logout`, `-o json listAccounts`
+- `-a <account> jsonRpc`: JSON-RPC on stdin/stdout, one JSON object per line,
+  logs on stderr
+- notifications: `receive` (envelopes), `roomsChanged` and `contactsChanged`
+- methods: `send` (optional `allowPlaintext`), `listGroups`, `listContacts`,
+  `acceptContact` / `declineContact` (pending requests are listed by
+  `listContacts` with `isHidden: true`), `joinRoom` / `createRoom` (optional
+  `nick`), `leaveRoom`, `getProfile`, `getAvatar`, `listIdentities`
+- unsupported methods return an error
+
+Conversation keys follow the Corvus convention: direct chats are
+`xmpp:<lower-case bare JID>`, rooms are `g:<lower-case room JID>` (backend
+group id is the room JID).
+
+## Test
+
+```sh
+cargo test --locked
+cargo fmt --check
+cargo clippy --all-targets
+```

@@ -1,0 +1,2240 @@
+//! Connection, OMEMO 2 encryption and JSON-RPC methods of corvus-xmpp.
+//!
+//! One `jsonRpc` process is one XMPP account (one bare JID). The program keeps
+//! one stream to the server, reconnects with backoff, publishes its OMEMO 2
+//! device list and bundle, and encrypts outgoing messages for every OMEMO 2
+//! device of a peer or room occupant. A message that cannot be encrypted is
+//! refused with the `plaintext confirmation required: ...` error unless the
+//! caller retries with `allowPlaintext: true`.
+
+use crate::{accounts, envelope, protocol};
+use futures_util::StreamExt;
+use jid::{BareJid, Jid};
+use omemo_doubleratchet::dh_ratchet::DhPrivProvider;
+use omemo_pep::{
+    bootstrap_and_save_active, bootstrap_and_save_active_oldmemo, caps_for_self, encrypt_to_peers,
+    encrypt_to_peers_oldmemo, fetch_bundle, fetch_device_list, fetch_old_bundle,
+    fetch_old_device_list, inbound_kind, inbound_kind_oldmemo, install_identity_random,
+    old_bundle_from_store, parse_encrypted_message, publish_device_list, publish_my_bundle,
+    publish_old_bundle, publish_old_device_list, receive_first_message,
+    receive_first_message_oldmemo, receive_followup, receive_followup_oldmemo, replenish_opks,
+    send_encrypted, send_encrypted_old, send_encrypted_with_caps, x3dh_state_from_store, Backend,
+    Client, Device, DeviceList, Encrypted, EncryptedAny, Event as XmppEvent, InboundKind,
+    InboundOldKind, KexCarrier, KexCarrierOld, MucEvent, MucRoom, OldDeviceList, OldEncrypted,
+    PeerSpec, PeerSpecOld, PepError, Stanza, Store, TrustPolicy, TrustState,
+};
+use rand_core::{OsRng, RngCore};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use xmpp_parsers::message::{Lang, Message as XmppMessage, MessageType};
+#[cfg(test)]
+use xmpp_parsers::minidom::Element;
+use xmpp_parsers::presence::{Presence, Type as PresenceType};
+
+const REPLENISH_TARGET: u32 = 100;
+const OPK_REFILL_THRESHOLD: u32 = 50;
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(60);
+
+enum Command {
+    Rpc { request: protocol::Request },
+    Shutdown,
+}
+
+enum Wake {
+    Command(Option<Command>),
+    Event(Option<XmppEvent>),
+    OpkCheck,
+}
+
+/// One account's state that survives reconnects. The stream itself lives only
+/// inside one connection attempt.
+struct Session {
+    own_jid: BareJid,
+    own_jid_str: String,
+    own_device_id: u32,
+    store: Store,
+    rooms: HashMap<BareJid, MucRoom>,
+    contacts: HashMap<String, String>,
+    pending_requests: HashMap<String, String>,
+    out: mpsc::UnboundedSender<Value>,
+}
+
+impl Session {
+    fn notify(&self, method: &str, params: Value) {
+        let _ = self.out.send(protocol::notification(method, params));
+    }
+
+    fn notify_receive(&self, incoming: envelope::Incoming) {
+        if let Some(value) = incoming.to_envelope() {
+            self.notify("receive", json!({"envelope": value}));
+        }
+    }
+
+    fn notify_rooms_changed(&self) {
+        self.notify("roomsChanged", json!({}));
+    }
+
+    async fn after_connected(&mut self, client: &mut Client) -> Result<(), String> {
+        announce_presence(client).await?;
+        publish_identity(client, &self.store, self.own_device_id).await?;
+        // Re-join rooms that were open before the stream dropped.
+        let room_jids: Vec<BareJid> = self.rooms.keys().cloned().collect();
+        for room_jid in room_jids {
+            if let Some(room) = self.rooms.get_mut(&room_jid) {
+                room.occupants.clear();
+                if let Err(e) = room.send_join(client).await {
+                    eprintln!("corvus-xmpp: cannot re-join {room_jid}: {e}");
+                }
+            }
+        }
+        self.notify_rooms_changed();
+        Ok(())
+    }
+}
+
+fn random_priv_provider(count: usize) -> Box<dyn DhPrivProvider> {
+    let privs: Vec<[u8; 32]> = (0..count)
+        .map(|_| {
+            let mut p = [0u8; 32];
+            OsRng.fill_bytes(&mut p);
+            p
+        })
+        .collect();
+    omemo_twomemo::fixed_priv_provider(privs)
+}
+
+fn ensure_local_identity(own_jid: &BareJid, store: &mut Store) -> Result<u32, String> {
+    let identity = match store
+        .get_identity()
+        .map_err(|e| format!("cannot read the OMEMO identity: {e}"))?
+    {
+        Some(identity) => identity,
+        None => {
+            // Keep the id inside i32::MAX: some clients read it as signed.
+            let device_id = OsRng.next_u32() & 0x7FFF_FFFF;
+            install_identity_random(
+                store,
+                own_jid.as_str(),
+                device_id,
+                REPLENISH_TARGET,
+                &mut OsRng,
+            )
+            .map_err(|e| format!("cannot create the OMEMO identity: {e}"))?
+        }
+    };
+    replenish_opks(store, REPLENISH_TARGET, &mut OsRng)
+        .map_err(|e| format!("cannot refill OMEMO one-time prekeys: {e}"))?;
+    Ok(identity.device_id)
+}
+
+fn build_client(own_jid: &BareJid, server: &Option<String>, password: &str) -> Client {
+    match server {
+        Some(addr) => omemo_pep::connect_starttls_addr(own_jid.clone(), password, addr.clone()),
+        None => omemo_pep::connect_starttls(own_jid.clone(), password),
+    }
+}
+
+async fn await_online(client: &mut Client) -> Result<(), String> {
+    tokio::time::timeout(ONLINE_TIMEOUT, async {
+        while let Some(event) = client.next().await {
+            if matches!(event, XmppEvent::Online { .. }) {
+                return Ok(());
+            }
+        }
+        Err("the stream ended before the server confirmed the login".to_string())
+    })
+    .await
+    .map_err(|_| "login timed out".to_string())?
+}
+
+async fn announce_presence(client: &mut Client) -> Result<(), String> {
+    client
+        .send_stanza(Presence::available().into())
+        .await
+        .map_err(|e| format!("cannot send the initial presence: {e}"))?;
+    Ok(())
+}
+
+async fn republish_old_bundle(
+    client: &mut Client,
+    store: &Store,
+    device_id: u32,
+) -> Result<(), String> {
+    let bundle = old_bundle_from_store(store)
+        .map_err(|e| format!("cannot build the OMEMO 0.3 bundle: {e}"))?;
+    publish_old_bundle(client, device_id, &bundle)
+        .await
+        .map_err(|e| format!("cannot publish the OMEMO 0.3 bundle: {e}"))
+}
+
+async fn publish_old_identity(
+    client: &mut Client,
+    store: &Store,
+    device_id: u32,
+) -> Result<(), String> {
+    let device_list = OldDeviceList {
+        devices: vec![device_id],
+    };
+    publish_old_device_list(client, &device_list)
+        .await
+        .map_err(|e| format!("cannot publish the OMEMO 0.3 device list: {e}"))?;
+    republish_old_bundle(client, store, device_id).await
+}
+
+async fn republish_bundles(client: &mut Client, store: &Store, device_id: u32) {
+    if let Err(e) = publish_my_bundle(store, client, device_id).await {
+        eprintln!("corvus-xmpp: cannot republish the OMEMO 2 bundle: {e}");
+    }
+    if let Err(e) = republish_old_bundle(client, store, device_id).await {
+        eprintln!("corvus-xmpp: cannot republish the OMEMO 0.3 bundle: {e}");
+    }
+}
+
+async fn publish_identity(
+    client: &mut Client,
+    store: &Store,
+    device_id: u32,
+) -> Result<(), String> {
+    let device_list = DeviceList {
+        devices: vec![Device {
+            id: device_id,
+            label: None,
+            labelsig: None,
+        }],
+    };
+    publish_device_list(client, &device_list)
+        .await
+        .map_err(|e| format!("cannot publish the OMEMO 2 device list: {e}"))?;
+    publish_my_bundle(store, client, device_id)
+        .await
+        .map_err(|e| format!("cannot publish the OMEMO 2 bundle: {e}"))?;
+    if let Err(e) = publish_old_identity(client, store, device_id).await {
+        eprintln!("corvus-xmpp: {e}");
+    }
+    Ok(())
+}
+
+/// Connects, logs in and publishes the OMEMO data once. Used by `login` so a
+/// wrong password or a server without PEP fails right away instead of storing
+/// a broken account.
+pub async fn login_check(
+    account: &str,
+    jid: &str,
+    server: &Option<String>,
+    password: &str,
+) -> Result<(), String> {
+    let own_jid: BareJid = jid
+        .parse()
+        .map_err(|e| format!("not a valid Jabber ID {jid:?}: {e}"))?;
+    accounts::create_account_dir(account)
+        .map_err(|e| format!("cannot create the account directory: {e}"))?;
+    let mut store = Store::open(accounts::omemo_store_path(account))
+        .map_err(|e| format!("cannot open the OMEMO store: {e}"))?;
+    let device_id = ensure_local_identity(&own_jid, &mut store)?;
+    let mut client = build_client(&own_jid, server, password);
+    await_online(&mut client).await?;
+    announce_presence(&mut client).await?;
+    publish_identity(&mut client, &store, device_id).await?;
+    let _ = client.send_stanza(Presence::unavailable().into()).await;
+    Ok(())
+}
+
+/// Runs the JSON-RPC daemon for one stored account.
+pub async fn serve(account: &str) -> Result<(), String> {
+    let config = accounts::load_config(account)?;
+    let own_jid: BareJid = config
+        .account
+        .parse()
+        .map_err(|e| format!("the account has an invalid Jabber ID: {e}"))?;
+    let password = config
+        .password
+        .clone()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "the account has no password; log in again".to_string())?;
+    accounts::create_account_dir(account)
+        .map_err(|e| format!("cannot create the account directory: {e}"))?;
+    let mut store = Store::open(accounts::omemo_store_path(account))
+        .map_err(|e| format!("cannot open the OMEMO store: {e}"))?;
+    let own_device_id = ensure_local_identity(&own_jid, &mut store)?;
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(value) = out_rx.recv().await {
+            let mut line = value.to_string();
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
+    let input_out = out_tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match protocol::parse_request(line) {
+                Ok(request) => {
+                    if cmd_tx.send(Command::Rpc { request }).is_err() {
+                        break;
+                    }
+                }
+                Err(message) => {
+                    let _ = input_out.send(protocol::error(&None, message));
+                }
+            }
+        }
+        let _ = cmd_tx.send(Command::Shutdown);
+    });
+
+    let mut session = Session {
+        own_jid: own_jid.clone(),
+        own_jid_str: own_jid.to_string().to_lowercase(),
+        own_device_id,
+        store,
+        rooms: HashMap::new(),
+        contacts: HashMap::new(),
+        pending_requests: HashMap::new(),
+        out: out_tx.clone(),
+    };
+
+    let mut backoff_secs: u64 = 1;
+    loop {
+        let mut client = build_client(&session.own_jid, &config.server, &password);
+        match await_online(&mut client).await {
+            Ok(()) => {
+                backoff_secs = 1;
+                if let Err(e) = session.after_connected(&mut client).await {
+                    eprintln!("corvus-xmpp: {e}");
+                }
+                let shutdown = run_connected(&mut client, &mut session, &mut cmd_rx).await?;
+                if shutdown {
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                eprintln!("corvus-xmpp: cannot connect: {e}");
+            }
+        }
+        // Wait before the next attempt, answering queued requests with an
+        // error instead of letting Corvus wait forever.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(backoff_secs);
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    None | Some(Command::Shutdown) => return Ok(()),
+                    Some(Command::Rpc { request }) => {
+                        let _ = session.out.send(protocol::error(
+                            &request.id,
+                            format!(
+                                "the XMPP connection is not ready (request {} failed)",
+                                request.method
+                            ),
+                        ));
+                    }
+                },
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+        backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+async fn run_connected(
+    client: &mut Client,
+    session: &mut Session,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+) -> Result<bool, String> {
+    let mut opk_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    opk_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let wake = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => Wake::Command(cmd),
+            event = client.next() => Wake::Event(event),
+            _ = opk_timer.tick() => Wake::OpkCheck,
+        };
+        match wake {
+            Wake::Command(None) | Wake::Command(Some(Command::Shutdown)) => {
+                let room_jids: Vec<BareJid> = session.rooms.keys().cloned().collect();
+                for room_jid in room_jids {
+                    if let Some(room) = session.rooms.get(&room_jid) {
+                        let _ = room.send_leave(client).await;
+                    }
+                }
+                return Ok(true);
+            }
+            Wake::Command(Some(Command::Rpc { request })) => {
+                let answer = match handle_rpc(client, session, request.clone()).await {
+                    Ok(result) => protocol::response(&request.id, result),
+                    Err(message) => protocol::error(&request.id, message),
+                };
+                let _ = session.out.send(answer);
+            }
+            Wake::OpkCheck => match session.store.count_unconsumed_opks() {
+                Ok(count) if count < OPK_REFILL_THRESHOLD => {
+                    if let Err(e) = replenish_opks(&mut session.store, REPLENISH_TARGET, &mut OsRng)
+                    {
+                        eprintln!("corvus-xmpp: cannot refill OMEMO prekeys: {e}");
+                    }
+                    republish_bundles(client, &session.store, session.own_device_id).await;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("corvus-xmpp: cannot read the OMEMO prekey count: {e}"),
+            },
+            Wake::Event(None) => return Ok(false),
+            Wake::Event(Some(XmppEvent::Disconnected(e))) => {
+                eprintln!("corvus-xmpp: connection lost: {e}");
+                return Ok(false);
+            }
+            Wake::Event(Some(XmppEvent::Online { resumed, .. })) => {
+                if !resumed {
+                    if let Err(e) = session.after_connected(client).await {
+                        eprintln!("corvus-xmpp: {e}");
+                    }
+                }
+            }
+            Wake::Event(Some(XmppEvent::Stanza(Stanza::Message(msg)))) => {
+                if let Err(e) = handle_message(client, session, msg).await {
+                    eprintln!("corvus-xmpp: inbound message: {e}");
+                }
+            }
+            Wake::Event(Some(XmppEvent::Stanza(Stanza::Presence(presence)))) => {
+                if let Err(e) = handle_presence(client, session, &presence).await {
+                    eprintln!("corvus-xmpp: inbound presence: {e}");
+                }
+            }
+            Wake::Event(Some(XmppEvent::Stanza(_))) => {}
+        }
+    }
+}
+
+fn param<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(value) = params.get(*key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn recipient_param(params: &Value) -> Option<&str> {
+    for key in ["recipient", "recipients"] {
+        match params.get(key) {
+            Some(Value::String(value)) if !value.trim().is_empty() => return Some(value.trim()),
+            Some(Value::Array(items)) => {
+                if let Some(value) = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|v| !v.trim().is_empty())
+                {
+                    return Some(value.trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_room(raw: &str) -> Result<BareJid, String> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("g:").unwrap_or(raw).trim();
+    if raw.is_empty() {
+        return Err("the room JID is empty".into());
+    }
+    if !raw.contains('@') {
+        return Err(format!(
+            "not a valid room JID (expected room@conference.server): {raw:?}"
+        ));
+    }
+    let normalized =
+        accounts::normalize_jid(raw).map_err(|e| format!("not a valid room JID {raw:?}: {e}"))?;
+    normalized
+        .parse()
+        .map_err(|e| format!("not a valid room JID {raw:?}: {e}"))
+}
+
+fn normalize_nick(raw: Option<&str>, own_jid: &BareJid) -> Result<String, String> {
+    let nick = match raw {
+        Some(value) => value.trim().to_string(),
+        None => own_jid
+            .as_str()
+            .split_once('@')
+            .map(|(local, _)| local.to_string())
+            .filter(|local| !local.is_empty())
+            .unwrap_or_else(|| "corvus".to_string()),
+    };
+    if nick.is_empty() || nick.len() > 64 {
+        return Err("not a valid room nickname".into());
+    }
+    if nick
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | ':'))
+    {
+        return Err(format!("not a valid room nickname: {nick:?}"));
+    }
+    Ok(nick)
+}
+
+async fn send_plaintext_direct(
+    client: &mut Client,
+    peer: &BareJid,
+    body: &str,
+) -> Result<(), String> {
+    let message =
+        XmppMessage::chat(Some(Jid::from(peer.clone()))).with_body(Lang::new(), body.to_owned());
+    client
+        .send_stanza(message.into())
+        .await
+        .map_err(|e| format!("cannot send the XMPP message: {e}"))?;
+    Ok(())
+}
+
+async fn send_plaintext_room(
+    client: &mut Client,
+    room: &BareJid,
+    body: &str,
+) -> Result<(), String> {
+    let message = XmppMessage::groupchat(Some(Jid::from(room.clone())))
+        .with_body(Lang::new(), body.to_owned());
+    client
+        .send_stanza(message.into())
+        .await
+        .map_err(|e| format!("cannot send the room message: {e}"))?;
+    Ok(())
+}
+
+fn is_no_device_list(error: &PepError) -> bool {
+    matches!(
+        error,
+        PepError::NoDeviceList | PepError::NoPayload | PepError::ServerError(_)
+    )
+}
+
+async fn bootstrap_peer(
+    client: &mut Client,
+    store: &mut Store,
+    peer: &BareJid,
+    device: u32,
+) -> Result<omemo_pep::KexCarrier, String> {
+    let bundle = fetch_bundle(client, Some(peer.clone()), device)
+        .await
+        .map_err(|e| format!("cannot fetch the bundle of {peer}/{device}: {e}"))?;
+    let opk_id = bundle
+        .prekeys
+        .first()
+        .ok_or_else(|| format!("{peer}/{device} has no one-time prekeys left"))?
+        .id;
+    let mut ephemeral_priv = [0u8; 32];
+    OsRng.fill_bytes(&mut ephemeral_priv);
+    bootstrap_and_save_active(
+        store,
+        peer.as_str(),
+        device,
+        &bundle,
+        opk_id,
+        ephemeral_priv,
+        random_priv_provider(32),
+    )
+    .map_err(|e| format!("cannot start the OMEMO session with {peer}/{device}: {e}"))
+}
+
+async fn bootstrap_peer_oldmemo(
+    client: &mut Client,
+    store: &mut Store,
+    peer: &BareJid,
+    device: u32,
+) -> Result<KexCarrierOld, String> {
+    let bundle = fetch_old_bundle(client, Some(peer.clone()), device)
+        .await
+        .map_err(|e| format!("cannot fetch the OMEMO 0.3 bundle of {peer}/{device}: {e}"))?;
+    let opk_id = bundle
+        .prekeys
+        .first()
+        .ok_or_else(|| format!("{peer}/{device} has no OMEMO 0.3 one-time prekeys left"))?
+        .id;
+    let mut ephemeral_priv = [0u8; 32];
+    OsRng.fill_bytes(&mut ephemeral_priv);
+    bootstrap_and_save_active_oldmemo(
+        store,
+        peer.as_str(),
+        device,
+        &bundle,
+        opk_id,
+        ephemeral_priv,
+        random_priv_provider(32),
+    )
+    .map_err(|e| format!("cannot start the OMEMO 0.3 session with {peer}/{device}: {e}"))
+}
+
+async fn send_direct(
+    client: &mut Client,
+    session: &mut Session,
+    peer: &BareJid,
+    body: &str,
+    allow_plaintext: bool,
+) -> Result<(), String> {
+    let peer_str = peer.to_string().to_lowercase();
+    let mut reason = format!("{peer} has no OMEMO 2 devices");
+    let listed = match fetch_device_list(client, Some(peer.clone())).await {
+        Ok(list) => Some(
+            list.devices
+                .into_iter()
+                .map(|device| device.id)
+                .collect::<BTreeSet<u32>>(),
+        ),
+        Err(error) if is_no_device_list(&error) => None,
+        Err(error) => {
+            return Err(format!(
+                "cannot fetch the OMEMO device list of {peer}: {error}"
+            ))
+        }
+    };
+    let mut devices = listed.unwrap_or_default();
+    devices.remove(&session.own_device_id);
+    if !devices.is_empty() {
+        let mut prespecs: Vec<(u32, Option<KexCarrier>)> = Vec::new();
+        for device in devices {
+            let mut has_session = session
+                .store
+                .load_session_snapshot(&peer_str, device)
+                .map_err(|e| format!("cannot read the OMEMO session with {peer}/{device}: {e}"))?
+                .is_some();
+            if has_session
+                && session
+                    .store
+                    .has_legacy_pending_kex(Backend::Twomemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the pending OMEMO key exchange with {peer}/{device}: {e}"
+                        )
+                    })?
+            {
+                session
+                    .store
+                    .delete_session(&peer_str, device)
+                    .map_err(|e| {
+                        format!("cannot reset the OMEMO session with {peer}/{device}: {e}")
+                    })?;
+                session
+                    .store
+                    .clear_pending_kex(Backend::Twomemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot clear the pending OMEMO key exchange with {peer}/{device}: {e}"
+                        )
+                    })?;
+                has_session = false;
+            }
+            if has_session {
+                let pending = session
+                    .store
+                    .load_pending_kex(Backend::Twomemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the pending OMEMO key exchange with {peer}/{device}: {e}"
+                        )
+                    })?
+                    .map(|kex| KexCarrier {
+                        pk_id: kex.pk_id,
+                        spk_id: kex.spk_id,
+                        ik: kex.ik,
+                        ek: kex.ek,
+                    });
+                prespecs.push((device, pending));
+                continue;
+            }
+            match bootstrap_peer(client, &mut session.store, peer, device).await {
+                Ok(kex) => prespecs.push((device, Some(kex))),
+                Err(e) => eprintln!("corvus-xmpp: skipping device {peer}/{device}: {e}"),
+            }
+        }
+        if !prespecs.is_empty() {
+            let specs: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)> = prespecs
+                .iter()
+                .map(|(device, kex)| {
+                    (
+                        PeerSpec {
+                            jid: peer_str.as_str(),
+                            device_id: *device,
+                            kex: kex.clone(),
+                        },
+                        random_priv_provider(16),
+                    )
+                })
+                .collect();
+            let encrypted = encrypt_to_peers(
+                &mut session.store,
+                session.own_device_id,
+                &peer_str,
+                body,
+                specs,
+            )
+            .map_err(|e| format!("cannot encrypt for {peer}: {e}"))?;
+
+            return match caps_for_self(&session.store, session.own_device_id) {
+                Ok(caps) => send_encrypted_with_caps(client, peer.clone(), &encrypted, &caps)
+                    .await
+                    .map_err(|e| format!("cannot send the encrypted message to {peer}: {e}")),
+                Err(_) => send_encrypted(client, peer.clone(), &encrypted)
+                    .await
+                    .map_err(|e| format!("cannot send the encrypted message to {peer}: {e}")),
+            };
+        }
+        reason = format!("{peer} has no usable OMEMO 2 bundle");
+    }
+
+    // Fall back to OMEMO 0.3 for clients that do not support OMEMO 2.
+    let old_listed = match fetch_old_device_list(client, Some(peer.clone())).await {
+        Ok(list) => Some(list.devices),
+        Err(error) if is_no_device_list(&error) => None,
+        Err(error) => {
+            eprintln!("corvus-xmpp: cannot fetch the OMEMO 0.3 device list of {peer}: {error}");
+            None
+        }
+    };
+    let mut old_devices: BTreeSet<u32> = old_listed.unwrap_or_default().into_iter().collect();
+    old_devices.remove(&session.own_device_id);
+    if !old_devices.is_empty() {
+        let mut prespecs: Vec<(u32, Option<KexCarrierOld>)> = Vec::new();
+        for device in old_devices {
+            let mut has_session = session
+                .store
+                .load_oldmemo_session_snapshot(&peer_str, device)
+                .map_err(|e| {
+                    format!("cannot read the OMEMO 0.3 session with {peer}/{device}: {e}")
+                })?
+                .is_some();
+            if has_session
+                && session
+                    .store
+                    .has_legacy_pending_kex(Backend::Oldmemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the pending OMEMO 0.3 key exchange with {peer}/{device}: {e}"
+                        )
+                    })?
+            {
+                session
+                    .store
+                    .delete_oldmemo_session(&peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot reset the OMEMO 0.3 session with {peer}/{device}: {e}"
+                        )
+                    })?;
+                session
+                    .store
+                    .clear_pending_kex(Backend::Oldmemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot clear the pending OMEMO 0.3 key exchange with {peer}/{device}: {e}"
+                        )
+                    })?;
+                has_session = false;
+            }
+            if has_session {
+                let pending = session
+                    .store
+                    .load_pending_kex(Backend::Oldmemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the pending OMEMO 0.3 key exchange with {peer}/{device}: {e}"
+                        )
+                    })?
+                    .map(|kex| KexCarrierOld {
+                        pk_id: kex.pk_id,
+                        spk_id: kex.spk_id,
+                        ik_curve: kex.ik,
+                        ek: kex.ek,
+                    });
+                prespecs.push((device, pending));
+                continue;
+            }
+            match bootstrap_peer_oldmemo(client, &mut session.store, peer, device).await {
+                Ok(kex) => prespecs.push((device, Some(kex))),
+                Err(e) => eprintln!("corvus-xmpp: skipping OMEMO 0.3 device {peer}/{device}: {e}"),
+            }
+        }
+        if !prespecs.is_empty() {
+            let specs: Vec<(PeerSpecOld<'_>, Box<dyn DhPrivProvider>)> = prespecs
+                .iter()
+                .map(|(device, kex)| {
+                    (
+                        PeerSpecOld {
+                            jid: peer_str.as_str(),
+                            device_id: *device,
+                            kex: kex.clone(),
+                        },
+                        random_priv_provider(16),
+                    )
+                })
+                .collect();
+            let encrypted =
+                encrypt_to_peers_oldmemo(&mut session.store, session.own_device_id, body, specs)
+                    .map_err(|e| format!("cannot encrypt for {peer} with OMEMO 0.3: {e}"))?;
+            return send_encrypted_old(client, peer.clone(), &encrypted)
+                .await
+                .map_err(|e| format!("cannot send the encrypted message to {peer}: {e}"));
+        }
+        reason = format!("{peer} has no usable OMEMO 0.3 bundle");
+    }
+
+    if allow_plaintext {
+        return send_plaintext_direct(client, peer, body).await;
+    }
+    Err(envelope::plaintext_confirmation(&reason))
+}
+
+async fn send_room(
+    client: &mut Client,
+    session: &mut Session,
+    room: &BareJid,
+    body: &str,
+    allow_plaintext: bool,
+) -> Result<(), String> {
+    let occupants = {
+        let muc = session
+            .rooms
+            .get(room)
+            .ok_or_else(|| format!("not in room {room}"))?;
+        muc.refresh_device_lists(client, &mut session.store)
+            .await
+            .map_err(|e| format!("cannot fetch the OMEMO device lists of {room}: {e}"))?
+    };
+
+    let own_device = session.own_device_id;
+    let mut targets: Vec<(BareJid, Vec<u32>)> = Vec::new();
+    for (jid, devices) in occupants {
+        let mut devices: BTreeSet<u32> = devices.into_iter().collect();
+        devices.remove(&own_device);
+        if !devices.is_empty() && jid != session.own_jid {
+            targets.push((jid, devices.into_iter().collect()));
+        }
+    }
+    if targets.is_empty() {
+        let reason = format!("no occupant of {room} has OMEMO 2 devices");
+        if allow_plaintext {
+            return send_plaintext_room(client, room, body).await;
+        }
+        return Err(envelope::plaintext_confirmation(&reason));
+    }
+
+    struct PreSpec {
+        peer: String,
+        device: u32,
+        kex: Option<omemo_pep::KexCarrier>,
+    }
+    let mut prespecs: Vec<PreSpec> = Vec::new();
+    for (jid, devices) in &targets {
+        let peer_str = jid.to_string().to_lowercase();
+        for &device in devices {
+            let mut has_session = session
+                .store
+                .load_session_snapshot(&peer_str, device)
+                .map_err(|e| format!("cannot read the OMEMO session with {jid}/{device}: {e}"))?
+                .is_some();
+            if has_session
+                && session
+                    .store
+                    .has_legacy_pending_kex(Backend::Twomemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the pending OMEMO key exchange with {jid}/{device}: {e}"
+                        )
+                    })?
+            {
+                session
+                    .store
+                    .delete_session(&peer_str, device)
+                    .map_err(|e| {
+                        format!("cannot reset the OMEMO session with {jid}/{device}: {e}")
+                    })?;
+                session
+                    .store
+                    .clear_pending_kex(Backend::Twomemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot clear the pending OMEMO key exchange with {jid}/{device}: {e}"
+                        )
+                    })?;
+                has_session = false;
+            }
+            if has_session {
+                let pending = session
+                    .store
+                    .load_pending_kex(Backend::Twomemo, &peer_str, device)
+                    .map_err(|e| {
+                        format!(
+                            "cannot read the pending OMEMO key exchange with {jid}/{device}: {e}"
+                        )
+                    })?
+                    .map(|kex| KexCarrier {
+                        pk_id: kex.pk_id,
+                        spk_id: kex.spk_id,
+                        ik: kex.ik,
+                        ek: kex.ek,
+                    });
+                prespecs.push(PreSpec {
+                    peer: peer_str.clone(),
+                    device,
+                    kex: pending,
+                });
+                continue;
+            }
+            match bootstrap_peer(client, &mut session.store, jid, device).await {
+                Ok(kex) => prespecs.push(PreSpec {
+                    peer: peer_str.clone(),
+                    device,
+                    kex: Some(kex),
+                }),
+                Err(e) => eprintln!("corvus-xmpp: skipping room device {jid}/{device}: {e}"),
+            }
+        }
+    }
+    if prespecs.is_empty() {
+        let reason = format!("no occupant of {room} has a usable OMEMO 2 bundle");
+        if allow_plaintext {
+            return send_plaintext_room(client, room, body).await;
+        }
+        return Err(envelope::plaintext_confirmation(&reason));
+    }
+
+    let room_str = room.to_string().to_lowercase();
+    let specs: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)> = prespecs
+        .iter()
+        .map(|spec| {
+            (
+                PeerSpec {
+                    jid: spec.peer.as_str(),
+                    device_id: spec.device,
+                    kex: spec.kex.clone(),
+                },
+                random_priv_provider(16),
+            )
+        })
+        .collect();
+    let encrypted = encrypt_to_peers(
+        &mut session.store,
+        session.own_device_id,
+        &room_str,
+        body,
+        specs,
+    )
+    .map_err(|e| format!("cannot encrypt for {room}: {e}"))?;
+
+    let muc = session
+        .rooms
+        .get(room)
+        .ok_or_else(|| format!("not in room {room}"))?;
+    muc.send_groupchat(client, &encrypted)
+        .await
+        .map_err(|e| format!("cannot send the room message to {room}: {e}"))
+}
+
+async fn handle_send(
+    client: &mut Client,
+    session: &mut Session,
+    params: &Value,
+) -> Result<Value, String> {
+    if params
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        return Err("attachments are not supported in XMPP chats".into());
+    }
+    if params
+        .get("viewOnce")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err("view-once messages are not supported in XMPP chats".into());
+    }
+    if params
+        .get("editTimestamp")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        > 0
+    {
+        return Err("editing messages is not supported in XMPP chats".into());
+    }
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .ok_or("the message is missing")?;
+    if message.trim().is_empty() {
+        return Err("the message is empty".into());
+    }
+    let allow_plaintext = params
+        .get("allowPlaintext")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(room_raw) = params
+        .get("groupId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let room = parse_room(room_raw)?;
+        send_room(client, session, &room, message, allow_plaintext).await?;
+    } else {
+        let raw = recipient_param(params).ok_or("no recipient given")?;
+        let raw = raw.strip_prefix("xmpp:").unwrap_or(raw);
+        let peer_str = accounts::normalize_jid(raw)?;
+        let peer: BareJid = peer_str
+            .parse()
+            .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
+        send_direct(client, session, &peer, message, allow_plaintext).await?;
+        session
+            .contacts
+            .insert(envelope::direct_key(&peer_str), peer_str);
+    }
+    Ok(json!({"timestamp": envelope::now_ms()}))
+}
+
+async fn handle_rpc(
+    client: &mut Client,
+    session: &mut Session,
+    request: protocol::Request,
+) -> Result<Value, String> {
+    let params = &request.params;
+    match request.method.as_str() {
+        "send" => handle_send(client, session, params).await,
+        "joinRoom" | "createRoom" => {
+            let raw = param(params, &["roomId", "room", "name"]).ok_or("no room given")?;
+            let room = parse_room(raw)?;
+            let nick_raw = params.get("nick").and_then(Value::as_str);
+            if session.rooms.contains_key(&room) {
+                return Ok(json!({"roomId": room.to_string()}));
+            }
+            let nick = normalize_nick(nick_raw, &session.own_jid)?;
+            let muc = MucRoom::new(room.clone(), nick);
+            muc.send_join(client)
+                .await
+                .map_err(|e| format!("cannot join {room}: {e}"))?;
+            if request.method == "createRoom" {
+                if let Err(e) = muc.accept_default_config(client).await {
+                    eprintln!("corvus-xmpp: cannot accept the default room config for {room}: {e}");
+                }
+            }
+            session.rooms.insert(room.clone(), muc);
+            session.notify_rooms_changed();
+            Ok(json!({"roomId": room.to_string()}))
+        }
+        "leaveRoom" => {
+            let raw = param(params, &["roomId", "room"]).ok_or("no room given")?;
+            let room = parse_room(raw)?;
+            if let Some(muc) = session.rooms.remove(&room) {
+                let _ = muc.send_leave(client).await;
+                session.notify_rooms_changed();
+            }
+            Ok(json!({}))
+        }
+        "listGroups" => {
+            let mut groups: Vec<Value> = Vec::new();
+            for (room, muc) in &session.rooms {
+                let room_str = room.to_string().to_lowercase();
+                let mut members: Vec<Value> = muc
+                    .occupants
+                    .values()
+                    .map(|occupant| {
+                        let real = occupant.real_jid.as_ref().map(|jid| jid.to_string());
+                        let uuid =
+                            envelope::occupant_key(&room_str, &occupant.nick, real.as_deref());
+                        json!({
+                            "number": "",
+                            "uuid": uuid,
+                            "name": occupant.nick,
+                            "isAdmin": false,
+                        })
+                    })
+                    .collect();
+                members.sort_by(|a, b| {
+                    a["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["name"].as_str().unwrap_or(""))
+                });
+                groups.push(json!({
+                    "id": room_str,
+                    "name": room_str,
+                    "description": "",
+                    "isMember": true,
+                    "isBlocked": false,
+                    "isArchived": false,
+                    "members": members,
+                }));
+            }
+            groups.sort_by(|a, b| {
+                a["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["id"].as_str().unwrap_or(""))
+            });
+            Ok(Value::Array(groups))
+        }
+        "listContacts" => Ok(contacts_json(session)),
+        "acceptContact" => {
+            let raw = param(params, &["recipient", "jid", "contact"]).ok_or("no contact given")?;
+            let raw = raw.strip_prefix("xmpp:").unwrap_or(raw);
+            let jid_str = accounts::normalize_jid(raw)?;
+            let jid: BareJid = jid_str
+                .parse()
+                .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
+            let key = envelope::direct_key(&jid_str);
+            session.pending_requests.remove(&key);
+            session.contacts.insert(key, jid_str);
+            client
+                .send_stanza(
+                    Presence::subscribed()
+                        .with_to(Jid::from(jid.clone()))
+                        .into(),
+                )
+                .await
+                .map_err(|e| format!("cannot accept the contact request from {jid}: {e}"))?;
+            client
+                .send_stanza(Presence::subscribe().with_to(Jid::from(jid)).into())
+                .await
+                .map_err(|e| format!("cannot subscribe to the contact {raw}: {e}"))?;
+            announce_presence(client).await?;
+            session.notify("contactsChanged", json!({}));
+            Ok(json!({}))
+        }
+        "declineContact" => {
+            let raw = param(params, &["recipient", "jid", "contact"]).ok_or("no contact given")?;
+            let raw = raw.strip_prefix("xmpp:").unwrap_or(raw);
+            let jid_str = accounts::normalize_jid(raw)?;
+            let jid: BareJid = jid_str
+                .parse()
+                .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
+            let key = envelope::direct_key(&jid_str);
+            session.pending_requests.remove(&key);
+            session.contacts.remove(&key);
+            client
+                .send_stanza(
+                    Presence::new(PresenceType::Unsubscribed)
+                        .with_to(Jid::from(jid))
+                        .into(),
+                )
+                .await
+                .map_err(|e| format!("cannot decline the contact request from {raw}: {e}"))?;
+            session.notify("contactsChanged", json!({}));
+            Ok(json!({}))
+        }
+        "listIdentities" => Ok(Value::Array(Vec::new())),
+        "getProfile" => Ok(json!({
+            "name": session.own_jid_str,
+            "account": session.own_jid_str,
+        })),
+        "getAvatar" => Ok(json!({})),
+        other => Err(format!("method {other:?} is not supported in XMPP chats")),
+    }
+}
+
+fn plaintext_body(message: &XmppMessage) -> Option<String> {
+    message
+        .get_best_body(Vec::new())
+        .map(|(_, body)| body.clone())
+}
+
+async fn decrypt_oldmemo(
+    client: &mut Client,
+    session: &mut Session,
+    encrypted: &OldEncrypted,
+    sender: &BareJid,
+    sender_str: &str,
+) -> Result<String, String> {
+    let sender_device = encrypted.sid;
+    let kind = inbound_kind_oldmemo(encrypted, session.own_device_id)
+        .map_err(|e| format!("cannot classify an OMEMO 0.3 message: {e}"))?;
+    let was_kex = matches!(kind, InboundOldKind::Kex);
+    let bytes = match kind {
+        InboundOldKind::Kex => {
+            let bundle = fetch_old_bundle(client, Some(sender.clone()), sender_device)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "cannot fetch the OMEMO 0.3 identity key of {sender}/{sender_device}: {e}"
+                    )
+                })?;
+            receive_first_message_oldmemo(
+                &mut session.store,
+                encrypted,
+                session.own_device_id,
+                sender_str,
+                sender_device,
+                bundle.identity_key_ed,
+                TrustPolicy::Tofu,
+                random_priv_provider(16),
+            )
+        }
+        InboundOldKind::Follow => receive_followup_oldmemo(
+            &mut session.store,
+            encrypted,
+            session.own_device_id,
+            sender_str,
+            sender_device,
+            random_priv_provider(16),
+        ),
+    }
+    .map_err(|e| {
+        format!("cannot decrypt an OMEMO 0.3 message from {sender}/{sender_device}: {e}")
+    })?;
+    let _ = replenish_opks(&mut session.store, REPLENISH_TARGET, &mut OsRng);
+    if was_kex {
+        republish_bundles(client, &session.store, session.own_device_id).await;
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("the OMEMO 0.3 message from {sender} is not UTF-8: {e}"))
+}
+
+fn locate_our_key<'a>(
+    encrypted: &'a Encrypted,
+    our_jid: &str,
+    our_device_id: u32,
+) -> Result<&'a omemo_pep::Key, String> {
+    encrypted
+        .keys
+        .iter()
+        .find(|group| group.jid == our_jid)
+        .and_then(|group| group.keys.iter().find(|key| key.rid == our_device_id))
+        .ok_or_else(|| format!("the OMEMO message has no key for {our_jid}/{our_device_id}"))
+}
+
+/// Decrypt a key-only OMEMO 2 session bootstrap (no `<payload>`).
+///
+/// QXmpp/Kaidan sends such a stanza when it builds a new session with us,
+/// before it sends any user message. The key entry carries an
+/// `OMEMOKeyExchange`; we must still create and save the session and consume
+/// the one-time prekey, or every following message fails with
+/// `SessionMissing`.
+fn receive_key_only_kex(
+    store: &mut Store,
+    encrypted: &Encrypted,
+    our_jid: &str,
+    our_device_id: u32,
+    sender_jid: &str,
+    sender_device_id: u32,
+    priv_provider: Box<dyn DhPrivProvider>,
+) -> Result<(), String> {
+    let key = locate_our_key(encrypted, our_jid, our_device_id)?;
+    if !key.kex {
+        return Err("the OMEMO key is not a key exchange".into());
+    }
+    let (pk_id, spk_id, peer_ik_ed, peer_ek, auth_bytes) =
+        omemo_twomemo::parse_key_exchange(&key.data)
+            .map_err(|e| format!("cannot parse the OMEMO key exchange: {e}"))?;
+    let trust = store
+        .record_first_seen(
+            sender_jid,
+            sender_device_id,
+            &peer_ik_ed,
+            TrustState::Trusted,
+        )
+        .map_err(|e| format!("cannot record the OMEMO device: {e}"))?;
+    if trust.state == TrustState::Untrusted {
+        return Err(format!(
+            "the OMEMO device {sender_jid}/{sender_device_id} is not trusted"
+        ));
+    }
+    if trust.ik_pub != peer_ik_ed {
+        return Err(format!(
+            "the OMEMO identity key of {sender_jid}/{sender_device_id} changed"
+        ));
+    }
+    let spk_pub = store
+        .get_spk(spk_id)
+        .map_err(|e| format!("cannot read the OMEMO signed prekey: {e}"))?
+        .ok_or_else(|| format!("the OMEMO signed prekey {spk_id} is missing"))?
+        .pub_key;
+    let opk_pub = store
+        .get_opk(pk_id)
+        .map_err(|e| format!("cannot read the OMEMO prekey: {e}"))?
+        .ok_or_else(|| format!("the OMEMO prekey {pk_id} is missing"))?
+        .pub_key;
+    let own_state = x3dh_state_from_store(store)
+        .map_err(|e| format!("cannot read the local OMEMO state: {e}"))?;
+    let header = omemo_x3dh::Header {
+        identity_key: peer_ik_ed,
+        ephemeral_key: peer_ek,
+        signed_pre_key: spk_pub,
+        pre_key: Some(opk_pub),
+    };
+    let (agreement, spk_pair) =
+        omemo_x3dh::get_shared_secret_passive(&own_state, &header, &[], true)
+            .map_err(|e| format!("cannot run the OMEMO key exchange: {e}"))?;
+    let alice_first_pub = omemo_twomemo::peek_dh_pub(&auth_bytes)
+        .map_err(|e| format!("cannot read the OMEMO ratchet key: {e}"))?;
+    let mut session = omemo_twomemo::TwomemoSession::create_passive(
+        agreement.associated_data,
+        agreement.shared_secret.to_vec(),
+        spk_pair.priv_key,
+        alice_first_pub,
+        priv_provider,
+    )
+    .map_err(|e| format!("cannot create the OMEMO session: {e}"))?;
+    session
+        .decrypt_message(&auth_bytes)
+        .map_err(|e| format!("cannot decrypt the OMEMO key exchange: {e}"))?;
+    store
+        .commit_first_inbound(sender_jid, sender_device_id, pk_id, &session)
+        .map_err(|e| format!("cannot save the OMEMO session: {e}"))?;
+    Ok(())
+}
+
+/// Advance an existing OMEMO 2 session with a key-only message (no `<payload>`).
+///
+/// QXmpp/Kaidan sends these as session completion acknowledgements and
+/// heartbeats. They carry no user content, but they advance the ratchet.
+fn receive_key_only_followup(
+    store: &mut Store,
+    encrypted: &Encrypted,
+    our_jid: &str,
+    our_device_id: u32,
+    sender_jid: &str,
+    sender_device_id: u32,
+    priv_provider: Box<dyn DhPrivProvider>,
+) -> Result<(), String> {
+    let key = locate_our_key(encrypted, our_jid, our_device_id)?;
+    if key.kex {
+        return Err("the OMEMO key is a key exchange".into());
+    }
+    if let Some(device) = store
+        .trusted_device(sender_jid, sender_device_id)
+        .map_err(|e| format!("cannot read the OMEMO trust state: {e}"))?
+    {
+        if device.state == TrustState::Untrusted {
+            return Err(format!(
+                "the OMEMO device {sender_jid}/{sender_device_id} is not trusted"
+            ));
+        }
+    }
+    let Some(snapshot) = store
+        .load_session_snapshot(sender_jid, sender_device_id)
+        .map_err(|e| format!("cannot read the OMEMO session: {e}"))?
+    else {
+        // A key-only message for an unknown session carries no content.
+        return Ok(());
+    };
+    let mut session = omemo_twomemo::TwomemoSession::from_snapshot(snapshot, priv_provider);
+    session
+        .decrypt_message(&key.data)
+        .map_err(|e| format!("cannot decrypt the key-only OMEMO message: {e}"))?;
+    store
+        .save_session(sender_jid, sender_device_id, &session)
+        .map_err(|e| format!("cannot save the OMEMO session: {e}"))?;
+    store
+        .clear_pending_kex(Backend::Twomemo, sender_jid, sender_device_id)
+        .map_err(|e| format!("cannot clear the pending OMEMO key exchange: {e}"))?;
+    Ok(())
+}
+
+async fn handle_message(
+    client: &mut Client,
+    session: &mut Session,
+    message: XmppMessage,
+) -> Result<(), String> {
+    let is_groupchat = matches!(message.type_, MessageType::Groupchat);
+    if matches!(message.type_, MessageType::Error) {
+        return Ok(());
+    }
+    let from = message
+        .from
+        .clone()
+        .ok_or_else(|| "message has no sender".to_string())?;
+    if is_groupchat {
+        handle_room_message(client, session, &message, &from).await
+    } else {
+        handle_direct_message(client, session, &message, &from).await
+    }
+}
+
+async fn handle_direct_message(
+    client: &mut Client,
+    session: &mut Session,
+    message: &XmppMessage,
+    from: &Jid,
+) -> Result<(), String> {
+    let sender_bare = from.to_bare();
+    if sender_bare == session.own_jid {
+        return Ok(());
+    }
+    let sender_str = sender_bare.to_string().to_lowercase();
+
+    match parse_encrypted_message(message) {
+        Ok(Some((_, EncryptedAny::Twomemo(encrypted)))) => {
+            let sender_device = encrypted.sid;
+            let kind = inbound_kind(&encrypted, &session.own_jid_str, session.own_device_id)
+                .map_err(|e| format!("cannot classify an OMEMO message from {sender_bare}: {e}"))?;
+            let was_kex = matches!(kind, InboundKind::Kex);
+            let has_payload = encrypted.payload.is_some();
+            let recovered = match (kind, has_payload) {
+                (InboundKind::Kex, true) => Some(
+                    receive_first_message(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &session.own_jid_str,
+                        &sender_str,
+                        sender_device,
+                        TrustPolicy::Tofu,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot decrypt an OMEMO message from {sender_bare}/{sender_device}: {e}"
+                        )
+                    })?,
+                ),
+                (InboundKind::Follow, true) => Some(
+                    receive_followup(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &session.own_jid_str,
+                        &sender_str,
+                        sender_device,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot decrypt an OMEMO message from {sender_bare}/{sender_device}: {e}"
+                        )
+                    })?,
+                ),
+                (InboundKind::Kex, false) => {
+                    receive_key_only_kex(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &sender_str,
+                        sender_device,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot process an OMEMO key exchange from {sender_bare}/{sender_device}: {e}"
+                        )
+                    })?;
+                    None
+                }
+                (InboundKind::Follow, false) => {
+                    receive_key_only_followup(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &sender_str,
+                        sender_device,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot process a key-only OMEMO message from {sender_bare}/{sender_device}: {e}"
+                        )
+                    })?;
+                    None
+                }
+            };
+            let _ = replenish_opks(&mut session.store, REPLENISH_TARGET, &mut OsRng);
+            if was_kex {
+                republish_bundles(client, &session.store, session.own_device_id).await;
+            }
+            let Some(recovered) = recovered else {
+                return Ok(());
+            };
+            let ts = envelope::timestamp_or_now(Some(&recovered.timestamp));
+            session
+                .contacts
+                .insert(envelope::direct_key(&sender_str), sender_str.clone());
+            session.notify_receive(envelope::Incoming {
+                group: None,
+                sender_nick: sender_str.clone(),
+                sender_key: envelope::direct_key(&sender_str),
+                body: recovered.body,
+                ts_ms: ts,
+            });
+            Ok(())
+        }
+        Ok(Some((_, EncryptedAny::Oldmemo(encrypted)))) => {
+            let body =
+                decrypt_oldmemo(client, session, &encrypted, &sender_bare, &sender_str).await?;
+            if body.is_empty() {
+                return Ok(());
+            }
+            session
+                .contacts
+                .insert(envelope::direct_key(&sender_str), sender_str.clone());
+            session.notify_receive(envelope::Incoming {
+                group: None,
+                sender_nick: sender_str.clone(),
+                sender_key: envelope::direct_key(&sender_str),
+                body,
+                ts_ms: envelope::now_ms(),
+            });
+            Ok(())
+        }
+        Ok(None) => {
+            let body = plaintext_body(message).unwrap_or_default();
+            session
+                .contacts
+                .insert(envelope::direct_key(&sender_str), sender_str.clone());
+            session.notify_receive(envelope::Incoming {
+                group: None,
+                sender_nick: sender_str.clone(),
+                sender_key: envelope::direct_key(&sender_str),
+                body,
+                ts_ms: envelope::now_ms(),
+            });
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "cannot parse an OMEMO message from {sender_bare}: {e}"
+        )),
+    }
+}
+
+async fn handle_room_message(
+    client: &mut Client,
+    session: &mut Session,
+    message: &XmppMessage,
+    from: &Jid,
+) -> Result<(), String> {
+    let from_full = from
+        .try_as_full()
+        .map_err(|_| "groupchat message has no nick in its sender".to_string())?;
+    let room_bare = from_full.to_bare();
+    let nick = from_full.resource().to_string();
+    let room_str = room_bare.to_string().to_lowercase();
+
+    let (real_jid, our_nick) = {
+        let muc = session
+            .rooms
+            .get(&room_bare)
+            .ok_or_else(|| format!("groupchat message from unknown room {room_bare}"))?;
+        (
+            muc.resolve_sender_real_jid(from_full).cloned(),
+            muc.our_nick.clone(),
+        )
+    };
+    // Skip the room echo of our own messages. In non-anonymous rooms the real
+    // JID matches; in anonymous rooms the nick does.
+    if real_jid.as_ref() == Some(&session.own_jid) || (real_jid.is_none() && nick == our_nick) {
+        return Ok(());
+    }
+    let real_str = real_jid.as_ref().map(|jid| jid.to_string().to_lowercase());
+    let sender_key = envelope::occupant_key(&room_str, &nick, real_str.as_deref());
+
+    match parse_encrypted_message(message) {
+        Ok(Some((_, EncryptedAny::Twomemo(encrypted)))) => {
+            let real_bare = real_jid.ok_or_else(|| {
+                format!(
+                    "cannot decrypt an OMEMO message in anonymous room {room_bare}: the real JID of {nick} is unknown"
+                )
+            })?;
+            let real_str = real_bare.to_string().to_lowercase();
+            let sender_device = encrypted.sid;
+            let kind = inbound_kind(&encrypted, &session.own_jid_str, session.own_device_id)
+                .map_err(|e| format!("cannot classify an OMEMO room message from {nick}: {e}"))?;
+            let was_kex = matches!(kind, InboundKind::Kex);
+            let has_payload = encrypted.payload.is_some();
+            let recovered = match (kind, has_payload) {
+                (InboundKind::Kex, true) => Some(
+                    receive_first_message(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &room_str,
+                        &real_str,
+                        sender_device,
+                        TrustPolicy::Tofu,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot decrypt an OMEMO room message from {nick}/{sender_device}: {e}"
+                        )
+                    })?,
+                ),
+                (InboundKind::Follow, true) => Some(
+                    receive_followup(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &room_str,
+                        &real_str,
+                        sender_device,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot decrypt an OMEMO room message from {nick}/{sender_device}: {e}"
+                        )
+                    })?,
+                ),
+                (InboundKind::Kex, false) => {
+                    receive_key_only_kex(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &real_str,
+                        sender_device,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot process an OMEMO room key exchange from {nick}/{sender_device}: {e}"
+                        )
+                    })?;
+                    None
+                }
+                (InboundKind::Follow, false) => {
+                    receive_key_only_followup(
+                        &mut session.store,
+                        &encrypted,
+                        &session.own_jid_str,
+                        session.own_device_id,
+                        &real_str,
+                        sender_device,
+                        random_priv_provider(16),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot process a key-only OMEMO room message from {nick}/{sender_device}: {e}"
+                        )
+                    })?;
+                    None
+                }
+            };
+            let _ = replenish_opks(&mut session.store, REPLENISH_TARGET, &mut OsRng);
+            if was_kex {
+                republish_bundles(client, &session.store, session.own_device_id).await;
+            }
+            let Some(recovered) = recovered else {
+                return Ok(());
+            };
+            let ts = envelope::timestamp_or_now(Some(&recovered.timestamp));
+            session.notify_receive(envelope::Incoming {
+                group: Some(envelope::Group {
+                    id: room_str.clone(),
+                    name: room_str,
+                }),
+                sender_nick: nick,
+                sender_key,
+                body: recovered.body,
+                ts_ms: ts,
+            });
+            Ok(())
+        }
+        Ok(Some((_, EncryptedAny::Oldmemo(encrypted)))) => {
+            let real_bare = real_jid.ok_or_else(|| {
+                format!(
+                    "cannot decrypt an OMEMO 0.3 message in anonymous room {room_bare}: the real JID of {nick} is unknown"
+                )
+            })?;
+            let real_str = real_bare.to_string().to_lowercase();
+            let body = decrypt_oldmemo(client, session, &encrypted, &real_bare, &real_str).await?;
+            if body.is_empty() {
+                return Ok(());
+            }
+            session.notify_receive(envelope::Incoming {
+                group: Some(envelope::Group {
+                    id: room_str.clone(),
+                    name: room_str,
+                }),
+                sender_nick: nick,
+                sender_key,
+                body,
+                ts_ms: envelope::now_ms(),
+            });
+            Ok(())
+        }
+        Ok(None) => {
+            let body = plaintext_body(message).unwrap_or_default();
+            session.notify_receive(envelope::Incoming {
+                group: Some(envelope::Group {
+                    id: room_str.clone(),
+                    name: room_str,
+                }),
+                sender_nick: nick,
+                sender_key,
+                body,
+                ts_ms: envelope::now_ms(),
+            });
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "cannot parse an OMEMO room message from {nick}: {e}"
+        )),
+    }
+}
+
+fn contacts_json(session: &Session) -> Value {
+    let mut contacts: Vec<(String, String, bool)> = Vec::new();
+    for (key, name) in &session.contacts {
+        if session.pending_requests.contains_key(key) {
+            continue;
+        }
+        contacts.push((key.clone(), name.clone(), false));
+    }
+    for (key, name) in &session.pending_requests {
+        contacts.push((key.clone(), name.clone(), true));
+    }
+    contacts.sort();
+    Value::Array(
+        contacts
+            .into_iter()
+            .map(|(uuid, name, hidden)| {
+                json!({
+                    "number": "",
+                    "uuid": uuid,
+                    "name": name,
+                    "profileName": name,
+                    "isBlocked": false,
+                    "isHidden": hidden,
+                    "isArchived": false,
+                    "isContact": true,
+                })
+            })
+            .collect(),
+    )
+}
+
+// Returns the JID to confirm when a known contact asks again. A new request is
+// stored as pending and sent to Corvus, which shows it as a message request.
+fn record_subscription_request(session: &mut Session, presence: &Presence) -> Option<BareJid> {
+    let from = presence.from.as_ref()?;
+    let bare = from.to_bare();
+    let jid = bare.to_string().to_lowercase();
+    if jid == session.own_jid_str {
+        return None;
+    }
+    let key = envelope::direct_key(&jid);
+    if session.contacts.contains_key(&key) {
+        return Some(bare);
+    }
+    let changed = !session.pending_requests.contains_key(&key);
+    session.pending_requests.insert(key, jid);
+    if changed {
+        session.notify("contactsChanged", json!({}));
+    }
+    None
+}
+
+async fn handle_presence(
+    client: &mut Client,
+    session: &mut Session,
+    presence: &Presence,
+) -> Result<(), String> {
+    let room_jids: Vec<BareJid> = session.rooms.keys().cloned().collect();
+    let mut changed = false;
+    for room_jid in room_jids {
+        let mut left = false;
+        if let Some(room) = session.rooms.get_mut(&room_jid) {
+            match room.handle_presence(presence) {
+                Ok(MucEvent::OutsideRoom) => {}
+                Ok(MucEvent::SelfLeft) => left = true,
+                Ok(_) => changed = true,
+                Err(_) => {}
+            }
+        }
+        if left {
+            session.rooms.remove(&room_jid);
+            changed = true;
+        }
+    }
+    if changed {
+        session.notify_rooms_changed();
+    }
+    if presence.type_ == PresenceType::Subscribe {
+        if let Some(jid) = record_subscription_request(session, presence) {
+            client
+                .send_stanza(Presence::subscribed().with_to(Jid::from(jid)).into())
+                .await
+                .map_err(|e| format!("cannot confirm the subscription: {e}"))?;
+        }
+    } else if presence.type_ == PresenceType::Unsubscribe {
+        if let Some(from) = presence.from.as_ref() {
+            let jid = from.to_bare().to_string().to_lowercase();
+            if session
+                .pending_requests
+                .remove(&envelope::direct_key(&jid))
+                .is_some()
+            {
+                session.notify("contactsChanged", json!({}));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_requests_are_listed_as_hidden_contacts() {
+        let store = Store::open_in_memory().expect("store");
+        let (out, _rx) = mpsc::unbounded_channel();
+        let mut session = Session {
+            own_jid: "bob@example.org".parse().expect("own jid"),
+            own_jid_str: "bob@example.org".into(),
+            own_device_id: 1,
+            store,
+            rooms: HashMap::new(),
+            contacts: HashMap::new(),
+            pending_requests: HashMap::new(),
+            out,
+        };
+        let from: Jid = "alice@example.org/phone".parse().expect("sender jid");
+        let presence = Presence::subscribe().with_from(from);
+        assert!(record_subscription_request(&mut session, &presence).is_none());
+        let key = envelope::direct_key("alice@example.org");
+        assert!(session.pending_requests.contains_key(&key));
+        let listed = contacts_json(&session);
+        let rows = listed.as_array().expect("contact rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uuid"], json!(key));
+        assert_eq!(rows[0]["isHidden"], json!(true));
+
+        session.pending_requests.remove(&key);
+        session.contacts.insert(key, "alice@example.org".into());
+        let listed = contacts_json(&session);
+        let rows = listed.as_array().expect("contact rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["isHidden"], json!(false));
+
+        // A known contact that asks again is confirmed, not shown as a request.
+        let confirm = record_subscription_request(&mut session, &presence);
+        assert_eq!(
+            confirm.map(|jid| jid.to_string()),
+            Some("alice@example.org".into())
+        );
+        assert!(session.pending_requests.is_empty());
+    }
+
+    #[test]
+    fn rooms_need_an_at_sign_and_have_no_g_prefix() {
+        let room = parse_room("g:Room@Conferences.Example.ORG").expect("a room");
+        assert_eq!(room.as_str(), "room@conferences.example.org");
+        assert_eq!(
+            parse_room("chat@muc.example.org").expect("a room").as_str(),
+            "chat@muc.example.org"
+        );
+        assert!(parse_room("no-at-sign").is_err());
+        assert!(parse_room("room@example.org/nick").is_err());
+        assert!(parse_room("").is_err());
+    }
+
+    #[test]
+    fn nicks_are_checked_and_default_to_the_local_part() {
+        let jid: BareJid = "Alice@Example.org".parse().expect("a JID");
+        assert_eq!(normalize_nick(None, &jid).expect("a nick"), "alice");
+        assert_eq!(
+            normalize_nick(Some(" Alice "), &jid).expect("a nick"),
+            "Alice"
+        );
+        assert!(normalize_nick(Some("a b"), &jid).is_err());
+        assert!(normalize_nick(Some("a/b"), &jid).is_err());
+        assert!(normalize_nick(Some(""), &jid).is_err());
+    }
+
+    #[test]
+    fn recipients_can_be_a_string_or_a_list() {
+        let one = json!({"recipient": ["bob@example.org"]});
+        assert_eq!(recipient_param(&one), Some("bob@example.org"));
+        let two = json!({"recipients": ["bob@example.org"]});
+        assert_eq!(recipient_param(&two), Some("bob@example.org"));
+        let empty = json!({"recipient": []});
+        assert_eq!(recipient_param(&empty), None);
+    }
+
+    #[test]
+    fn omemo_03_messages_are_parsed_and_decrypted() {
+        let mut alice = Store::open_in_memory().expect("alice store");
+        let mut bob = Store::open_in_memory().expect("bob store");
+        let alice_id =
+            install_identity_random(&mut alice, "alice@example.org", 1001, 5, &mut OsRng)
+                .expect("alice identity")
+                .device_id;
+        let bob_id = install_identity_random(&mut bob, "bob@example.org", 2001, 5, &mut OsRng)
+            .expect("bob identity")
+            .device_id;
+        let alice_bundle = old_bundle_from_store(&alice).expect("alice bundle");
+        let bob_bundle = old_bundle_from_store(&bob).expect("bob bundle");
+        let bob_opk = bob_bundle.prekeys[0].id;
+        let kex = bootstrap_and_save_active_oldmemo(
+            &mut alice,
+            "bob@example.org",
+            bob_id,
+            &bob_bundle,
+            bob_opk,
+            [0x77u8; 32],
+            random_priv_provider(32),
+        )
+        .expect("bootstrap oldmemo");
+
+        let encrypted = encrypt_to_peers_oldmemo(
+            &mut alice,
+            alice_id,
+            "hello from 0.3",
+            vec![(
+                PeerSpecOld {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: Some(kex),
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt oldmemo");
+        let xml = encrypted.encode().expect("encode oldmemo");
+        let element: Element = xml.parse().expect("parse oldmemo xml");
+        let message = XmppMessage::chat(Some("bob@example.org".parse().expect("bob jid")))
+            .with_payloads(vec![element]);
+        let parsed = parse_encrypted_message(&message)
+            .expect("parse oldmemo message")
+            .expect("an encrypted payload");
+        let EncryptedAny::Oldmemo(parsed) = parsed.1 else {
+            panic!("expected OMEMO 0.3");
+        };
+        assert_eq!(
+            inbound_kind_oldmemo(&parsed, bob_id).expect("kind"),
+            InboundOldKind::Kex
+        );
+        let plaintext = receive_first_message_oldmemo(
+            &mut bob,
+            &parsed,
+            bob_id,
+            "alice@example.org",
+            alice_id,
+            alice_bundle.identity_key_ed,
+            TrustPolicy::Tofu,
+            random_priv_provider(16),
+        )
+        .expect("decrypt kex oldmemo");
+        assert_eq!(plaintext, b"hello from 0.3");
+
+        let followup = encrypt_to_peers_oldmemo(
+            &mut alice,
+            alice_id,
+            "second message",
+            vec![(
+                PeerSpecOld {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: None,
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt followup");
+        assert_eq!(
+            inbound_kind_oldmemo(&followup, bob_id).expect("kind"),
+            InboundOldKind::Follow
+        );
+        let plaintext = receive_followup_oldmemo(
+            &mut bob,
+            &followup,
+            bob_id,
+            "alice@example.org",
+            alice_id,
+            random_priv_provider(16),
+        )
+        .expect("decrypt followup oldmemo");
+        assert_eq!(plaintext, b"second message");
+    }
+
+    #[test]
+    fn empty_omemo_2_messages_keep_the_session_in_sync() {
+        let mut alice = Store::open_in_memory().expect("alice store");
+        let mut bob = Store::open_in_memory().expect("bob store");
+        let alice_id =
+            install_identity_random(&mut alice, "alice@example.org", 1001, 5, &mut OsRng)
+                .expect("alice identity")
+                .device_id;
+        let bob_id = install_identity_random(&mut bob, "bob@example.org", 2001, 5, &mut OsRng)
+            .expect("bob identity")
+            .device_id;
+        let bob_bundle = omemo_pep::bundle_from_store(&bob).expect("bob bundle");
+        let bob_opk = bob_bundle.prekeys[0].id;
+        let kex = bootstrap_and_save_active(
+            &mut alice,
+            "bob@example.org",
+            bob_id,
+            &bob_bundle,
+            bob_opk,
+            [0x77u8; 32],
+            random_priv_provider(32),
+        )
+        .expect("bootstrap OMEMO 2");
+        let mut empty_kex = encrypt_to_peers(
+            &mut alice,
+            alice_id,
+            "bob@example.org",
+            "first",
+            vec![(
+                PeerSpec {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: Some(kex),
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt key exchange");
+        // QXmpp/Kaidan sends a key-only message to build the session.
+        empty_kex.payload = None;
+        assert_eq!(
+            inbound_kind(&empty_kex, "bob@example.org", bob_id).expect("kind"),
+            InboundKind::Kex
+        );
+        receive_key_only_kex(
+            &mut bob,
+            &empty_kex,
+            "bob@example.org",
+            bob_id,
+            "alice@example.org",
+            alice_id,
+            random_priv_provider(16),
+        )
+        .expect("save key-only key exchange");
+
+        let followup = encrypt_to_peers(
+            &mut alice,
+            alice_id,
+            "bob@example.org",
+            "arrives",
+            vec![(
+                PeerSpec {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: None,
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt followup");
+        let recovered = receive_followup(
+            &mut bob,
+            &followup,
+            "bob@example.org",
+            bob_id,
+            "bob@example.org",
+            "alice@example.org",
+            alice_id,
+            random_priv_provider(16),
+        )
+        .expect("decrypt followup after key-only key exchange");
+        assert_eq!(recovered.body, "arrives");
+
+        let mut empty_followup = encrypt_to_peers(
+            &mut alice,
+            alice_id,
+            "bob@example.org",
+            "ack",
+            vec![(
+                PeerSpec {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: None,
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt empty followup");
+        empty_followup.payload = None;
+        receive_key_only_followup(
+            &mut bob,
+            &empty_followup,
+            "bob@example.org",
+            bob_id,
+            "alice@example.org",
+            alice_id,
+            random_priv_provider(16),
+        )
+        .expect("save key-only followup");
+
+        let next = encrypt_to_peers(
+            &mut alice,
+            alice_id,
+            "bob@example.org",
+            "still arrives",
+            vec![(
+                PeerSpec {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: None,
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt next message");
+        let recovered = receive_followup(
+            &mut bob,
+            &next,
+            "bob@example.org",
+            bob_id,
+            "bob@example.org",
+            "alice@example.org",
+            alice_id,
+            random_priv_provider(16),
+        )
+        .expect("decrypt after key-only followup");
+        assert_eq!(recovered.body, "still arrives");
+    }
+
+    #[test]
+    fn pending_key_exchange_is_resent_until_the_peer_answers() {
+        let mut alice = Store::open_in_memory().expect("alice store");
+        let mut bob = Store::open_in_memory().expect("bob store");
+        let alice_id =
+            install_identity_random(&mut alice, "alice@example.org", 1001, 5, &mut OsRng)
+                .expect("alice identity")
+                .device_id;
+        let bob_id = install_identity_random(&mut bob, "bob@example.org", 2001, 5, &mut OsRng)
+            .expect("bob identity")
+            .device_id;
+        let bob_bundle = omemo_pep::bundle_from_store(&bob).expect("bob bundle");
+        let bob_opk = bob_bundle.prekeys[0].id;
+        let first_kex = bootstrap_and_save_active(
+            &mut alice,
+            "bob@example.org",
+            bob_id,
+            &bob_bundle,
+            bob_opk,
+            [0x77u8; 32],
+            random_priv_provider(32),
+        )
+        .expect("bootstrap OMEMO 2");
+
+        // First sending attempt is lost before reaching Bob.
+        let _lost = encrypt_to_peers(
+            &mut alice,
+            alice_id,
+            "bob@example.org",
+            "lost",
+            vec![(
+                PeerSpec {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: Some(first_kex),
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt lost key exchange");
+
+        let stored = alice
+            .load_pending_kex(Backend::Twomemo, "bob@example.org", bob_id)
+            .expect("load pending kex")
+            .expect("pending kex is kept");
+        let retry_kex = KexCarrier {
+            pk_id: stored.pk_id,
+            spk_id: stored.spk_id,
+            ik: stored.ik,
+            ek: stored.ek,
+        };
+        let retry = encrypt_to_peers(
+            &mut alice,
+            alice_id,
+            "bob@example.org",
+            "second",
+            vec![(
+                PeerSpec {
+                    jid: "bob@example.org",
+                    device_id: bob_id,
+                    kex: Some(retry_kex),
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt retried key exchange");
+        assert!(retry.keys[0].keys[0].kex, "retry is still a key exchange");
+        let recovered = receive_first_message(
+            &mut bob,
+            &retry,
+            "bob@example.org",
+            bob_id,
+            "bob@example.org",
+            "alice@example.org",
+            alice_id,
+            TrustPolicy::Tofu,
+            random_priv_provider(16),
+        )
+        .expect("decrypt retried key exchange");
+        assert_eq!(recovered.body, "second");
+
+        // Bob answers, so Alice stops wrapping messages in a key exchange.
+        let reply = encrypt_to_peers(
+            &mut bob,
+            bob_id,
+            "alice@example.org",
+            "reply",
+            vec![(
+                PeerSpec {
+                    jid: "alice@example.org",
+                    device_id: alice_id,
+                    kex: None,
+                },
+                random_priv_provider(16),
+            )],
+        )
+        .expect("encrypt reply");
+        let recovered = receive_followup(
+            &mut alice,
+            &reply,
+            "alice@example.org",
+            alice_id,
+            "alice@example.org",
+            "bob@example.org",
+            bob_id,
+            random_priv_provider(16),
+        )
+        .expect("decrypt reply");
+        assert_eq!(recovered.body, "reply");
+        assert!(
+            alice
+                .load_pending_kex(Backend::Twomemo, "bob@example.org", bob_id)
+                .expect("load pending kex")
+                .is_none(),
+            "peer answer clears pending kex"
+        );
+    }
+
+    #[test]
+    fn an_incoming_plaintext_body_is_read_from_the_message() {
+        let element: Element = "<message xmlns='jabber:client' from='bob@example.org' type='chat'><body>a &lt; b &amp; c</body></message>"
+            .parse()
+            .expect("a message stanza");
+        let message = XmppMessage::try_from(element).expect("a parsed message");
+        assert_eq!(plaintext_body(&message).as_deref(), Some("a < b & c"));
+        assert!(plaintext_body(&XmppMessage::chat(None)).is_none());
+    }
+}

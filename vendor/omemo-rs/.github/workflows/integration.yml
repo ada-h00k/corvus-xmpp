@@ -1,0 +1,138 @@
+name: integration
+
+# Brings up the local XMPP fixture MUC fixture and runs the
+# `#[ignore]`'d integration tests in `omemo-pep` (Stage 4 + Stage 5
+# gates plus the `connect` / `pep` smoke checks). Kept separate from
+# `ci.yml` because building the XMPP server image and waiting for the
+# container to come up adds ~60s — too slow to gate every PR on.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  prosody:
+    name: cargo test --ignored (Prosody)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + git + target
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-int-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-int-
+            ${{ runner.os }}-cargo-
+
+      - name: Pre-compile integration tests
+        # Build the test binaries first so the wait-for-Prosody step
+        # below is the only thing the container has to outlive.
+        run: cargo test -p omemo-pep --no-run --tests
+
+      - name: Bring up Prosody
+        run: |
+          docker compose -f test-vectors/integration/xmpp/docker-compose.yml up -d --build
+          # Tight wait loop with a 90s ceiling. Prosody's healthcheck
+          # interval is 5s, so it usually flips healthy in well under
+          # half that.
+          for _ in $(seq 1 45); do
+            status=$(docker compose -f test-vectors/integration/xmpp/docker-compose.yml ps --format json | head -n1)
+            if echo "$status" | grep -q '"Health":"healthy"'; then
+              echo "Prosody is healthy."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Prosody did not become healthy within 90s — last status:"
+          echo "$status"
+          docker compose -f test-vectors/integration/xmpp/docker-compose.yml logs
+          exit 1
+
+      - name: cargo test -- --ignored (omemo-pep + omemo-rs-cli)
+        run: |
+          cargo test -p omemo-pep -- --ignored
+          cargo test -p omemo-rs-cli --test cli -- --ignored
+
+      - name: Set up Python (cross-impl interop)
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install python-omemo + slixmpp + dependencies
+        # Using the system Python rather than the test-vectors venv
+        # because CI runners are clean per-job — saves the cost of
+        # cloning the upstream Python repos for fixture regen we
+        # don't run here. Pinning to the same versions
+        # `test-vectors/scripts/gen_*.py` already validate against.
+        run: |
+          python -m pip install -U pip
+          python -m pip install \
+              doubleratchet==1.3.0 \
+              x3dh==1.3.0 \
+              xeddsa==1.2.0 \
+              twomemo==2.1.0 \
+              oldmemo==2.1.0 \
+              'omemo>=2,<3' \
+              cryptography pydantic \
+              slixmpp slixmpp-omemo lxml
+
+      - name: cargo test --test python_interop -- --ignored (cross-impl)
+        env:
+          OMEMO_RS_PYTHON: python
+        run: |
+          cargo test -p omemo-rs-cli --test python_interop \
+              -- --ignored --test-threads=1
+
+      - name: cargo test --test python_interop_stanza -- --ignored
+        # Byte-exact cross-impl checks of the XEP-0384 v0.3 stanza
+        # encoder (bundle / device list / encrypted message), the
+        # OMEMO 2 twomemo encrypted-stanza shape, the SPK signature
+        # over `0x05 || curve25519_spk_pub`, AES-128-GCM body seal,
+        # and the SCE envelope structural-gap probe against
+        # python-omemo. Pins the documented Monal-compat divergences
+        # (`prekey="false"`, signed-i32 device id rendering) so an
+        # accidental "fix" surfaces here loudly. See
+        # `crates/omemo-stanza/tests/python_interop_stanza.rs`.
+        env:
+          OMEMO_RS_PYTHON: python
+        run: |
+          cargo test -p omemo-stanza --test python_interop_stanza \
+              -- --ignored
+
+      - name: cargo test --test python_interop_session -- --ignored
+        # Session-level cross-impl checks: OPK consume-once
+        # enforcement against a python-parsed KEX, and 3-device
+        # multi-recipient stanza shape (one <payload>, three
+        # distinct <key rid=…> sealed blobs, each decoding as a
+        # python `OMEMOKeyExchange` with the right pk_id). See
+        # `crates/omemo-pep/tests/python_interop_session.rs`.
+        env:
+          OMEMO_RS_PYTHON: python
+        run: |
+          cargo test -p omemo-pep --test python_interop_session \
+              -- --ignored
+
+      - name: Prosody logs (always, for debugging)
+        if: always()
+        run: docker compose -f test-vectors/integration/xmpp/docker-compose.yml logs --tail=200
+
+      - name: Stop Prosody
+        if: always()
+        run: docker compose -f test-vectors/integration/xmpp/docker-compose.yml down -v

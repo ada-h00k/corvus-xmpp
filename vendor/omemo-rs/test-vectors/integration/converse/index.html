@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>omemo-rs E2E — Converse.js</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <!--
+      Converse.js loaded from the official JSDelivr CDN. The
+      version is pinned to a known-good release rather than
+      `@latest` so this fixture stays reproducible across rebuilds.
+
+      Why CDN instead of npm + bundler?  This fixture is purely a
+      manual / browser-driven E2E rig — no Node toolchain, no
+      build step. The omemo-rs project consumes Converse.js as a
+      *peer client* (we test against it), not as a library, so the
+      simplest possible static asset is appropriate. If we later
+      vendor it (e.g. for fully offline CI), the same `<script>`
+      tag plus a downloaded bundle would work unchanged.
+
+      License note: Converse.js is MPL-2.0 (file-scoped weak
+      copyleft). This page links to it dynamically over the
+      network at test time; nothing from Converse.js source is
+      copied into the omemo-rs repository. See ADR-007 for our
+      MPL-2.0 stance.
+    -->
+    <!--
+      All Converse.js assets ride the same-origin `/dist/` path —
+      nginx reverse-proxies it to JSDelivr (see ../prosody/
+      docker-compose.yml + ../converse/nginx.conf). This makes
+      webpack's hard-coded `dist/` publicPath resolve correctly
+      for code-split chunks (emojis.js, omemo.js, language packs)
+      without browser CORS / SRI / WebCrypto-context drama.
+    -->
+    <link rel="stylesheet" href="/dist/converse.min.css" />
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: #f4f5f7;
+      }
+      header {
+        background: #2c3e50;
+        color: white;
+        padding: 8px 14px;
+        font-size: 14px;
+        line-height: 1.4;
+      }
+      header code {
+        background: rgba(255, 255, 255, 0.15);
+        padding: 1px 5px;
+        border-radius: 3px;
+      }
+      header a { color: #9bd2ff; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>omemo-rs E2E — Converse.js</strong>
+      &nbsp;|&nbsp; Local:
+      <code>http://localhost:8765/</code> &middot; LAN/HTTPS:
+      <code>https://&lt;host&gt;:8766/</code> (accept the self-signed
+      cert once). BOSH/WebSocket attach to the same origin via
+      <code>/http-bind/</code> + <code>/xmpp-websocket</code> (nginx
+      reverse-proxies to Prosody internally), so no second cert
+      acceptance is needed. Log in as e.g.
+      <code>e2e_alice@localhost</code> / <code>e2ealicepass</code>.
+      Open in another browser profile to drive a second session. See
+      <code>docs/converse-e2e.md</code> for the full workflow.
+    </header>
+
+    <script src="/dist/converse.min.js"></script>
+    <script>
+      // BOSH and WebSocket both ride **same-origin reverse proxy**
+      // through nginx — `/http-bind/` and `/xmpp-websocket` on
+      // whatever port the page itself was loaded from. Two payoffs:
+      //
+      //   * No CORS — same-origin XHR/WS just works.
+      //   * No SNI mismatch — nginx terminates TLS for any host
+      //     the cert covers, so `https://<lan-ip>:8766/` doesn't
+      //     hit Prosody's "unrecognized_name" SNI gate.
+      //
+      // For LAN access the secure context (HTTPS) is mandatory:
+      // browsers withhold `crypto.subtle` outside loopback HTTP /
+      // any HTTPS, and OMEMO + SCRAM-SHA-1 both need it. Open the
+      // page at https://<host>:8766/ and accept the self-signed
+      // cert once.
+      var origin = window.location.origin;  // e.g. "https://gpus.lcl:8766"
+      var ws_scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+      var bosh_url = origin + "/http-bind/";
+      var ws_url   = ws_scheme + "//" + window.location.host + "/xmpp-websocket";
+      converse.initialize({
+        bosh_service_url: bosh_url,
+        websocket_url: ws_url,
+        // Skip XEP-0156 host-meta discovery: Converse.js otherwise
+        // tries `https://<jid-domain>/.well-known/host-meta` first
+        // (i.e. https://localhost/ for `e2e_alice@localhost`),
+        // which is always 404 / connection-refused on this fixture
+        // and clutters the JS console with `Failed to fetch` noise.
+        // The hard-coded BOSH/WS URLs above are the source of
+        // truth.
+        discover_connection_methods: false,
+        // Auto-discovery would also work via XEP-0156 host-meta,
+        // but pinning the URL keeps the dev fixture deterministic.
+        authentication: "login",
+        auto_login: false,
+        auto_register_muc_nickname: true,
+        view_mode: "fullscreen",
+        // OMEMO 0.3 (eu.siacs.conversations.axolotl) — Converse.js
+        // 11.x doesn't speak OMEMO 2 yet; this is what omemo-rs's
+        // Stage 7 work targets specifically. The plugin is loaded
+        // via `whitelisted_plugins` so it shows up in the UI.
+        whitelisted_plugins: ["converse-omemo"],
+        // Bypass Converse.js's "click to allow" gate on every send.
+        // For an E2E rig where we *want* to verify encryption is
+        // actually happening, leaving the prompt on is more
+        // educational; but it gets old fast across sessions.
+        omemo_default: true,
+        // Trust on first use, mirroring our omemo-rs `TrustPolicy::Tofu`.
+        trusted_plugins: [],
+        // Surfacing the JID input clearly speeds up multi-session
+        // testing (otherwise it autocompletes from localStorage).
+        show_client_info_messages: false,
+        // Localhost-only — disable third-party calls.
+        allow_non_roster_messaging: true,
+        message_archiving: "always",
+        muc_show_join_leave: true,
+      });
+    </script>
+  </body>
+</html>

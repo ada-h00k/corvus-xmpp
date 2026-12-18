@@ -1,0 +1,61 @@
+# AGENTS.md
+
+Instructions for contributors working on corvus-xmpp.
+
+corvus-xmpp is the XMPP backend of [Corvus](https://github.com/ada-h00k/Corvus),
+a desktop multi-messenger. It is a single Rust executable. Corvus starts it as
+a separate process and talks to it over a JSON-RPC line protocol on stdin/stdout,
+the same protocol it uses for `corvus-cli` (Signal), `corvus-matrix` (Matrix)
+and `corvus-irc` (IRC). Read [README.md](README.md) first.
+
+## Hard rules
+
+1. **Reuse what exists.** Before adding something, check whether the standard
+   library, a crate already in `Cargo.toml` or an existing helper does the job.
+   Do not add a second implementation of the same thing.
+2. **Rust only.** No other languages or native code in this repository, apart
+   from what dependencies bring. Avoid `unsafe`.
+3. **Code comments are in English.** This includes source comments, test names,
+   log and error messages and docs.
+4. **Commit messages must not name AI agents.** No `Co-Authored-By` trailers, no
+   "Generated with …", no agent or vendor names. Write short English commit
+   messages in the imperative mood that say what changed and why.
+5. **Never weaken encryption.** A plaintext send needs explicit permission from
+   the caller. No silent downgrade from OMEMO to plaintext.
+
+## What this program is
+
+- A backend that speaks the `corvus-cli` protocol for XMPP: `--version`,
+  `describe`, `login`, `logout`, `-o json listAccounts` and
+  `-a <account> jsonRpc`.
+- One account per bare JID. Corvus starts one `jsonRpc` process per account.
+- `stdout` of `jsonRpc` carries protocol lines only: one JSON object per line,
+  written through `src/protocol.rs`. Logs go to `stderr`.
+- Corvus is the intended client. Method names, parameters and envelope fields
+  are a contract with it.
+
+## Repository layout
+
+| File | What it does |
+|---|---|
+| `src/main.rs` | Command line, `--version`, `describe`, `login`, `logout`, dispatch |
+| `src/accounts.rs` | Account config on disk (hashed directory names, 0600/0700, XDG data dir) |
+| `src/protocol.rs` | JSON-RPC line framing and error shape Corvus reads |
+| `src/envelope.rs` | XMPP messages to the `receive` envelope Corvus parses (pure, unit tested) |
+| `src/xmpp.rs` | Connection, OMEMO 2, MUC state, RPC methods, reconnect |
+
+## Contract with Corvus
+
+- Account ids are lower-case bare JIDs (`alice@example.org`).
+- Conversation keys: direct chats are `xmpp:<lower-case bare JID>`, rooms are
+  `g:<lower-case room JID>` with the room JID as group id.
+- Envelopes use `source`, `sourceUuid`, `sourceName`, `timestamp` (milliseconds)
+  and `dataMessage` with `timestamp`, `message` and `groupInfo`.
+- `send` without `allowPlaintext: true` tries OMEMO first and fails with
+  `plaintext confirmation required: <reason>` when no usable OMEMO device
+  exists. With `allowPlaintext: true` it falls back to plaintext only when
+  OMEMO is not possible; if OMEMO works, it still sends encrypted.
+- `login` must not print anything except the account id on stdout. The password
+  comes from `CORVUS_XMPP_PASSWORD`; never log it.
+- Unsupported methods return an error instead of a silent success.
+- Account directory names are hashes; do not put JIDs in file or directory names.
