@@ -139,7 +139,10 @@ tell the server to close the session.
   roster and subscribes to them when a chat starts (`send`) or a request is
   accepted (`acceptContact`). Incoming messages and subscription requests
   from senders that are not in the roster are listed as pending message
-  requests (`isHidden: true`) until `acceptContact` or `declineContact`
+  requests (`isHidden: true`) until `acceptContact` or `declineContact`.
+  Server components on the own server (such as `pubsub.example.org`) are not
+  people: their presence subscriptions are confirmed automatically, their
+  roster entries stay hidden, and their messages never create requests
 - `listIdentities` returns stored OMEMO device fingerprints (`number` is the
   lower-case bare JID, `uuid` is `xmpp:<jid>`, `fingerprint` is the hex
   identity key, `trustLevel` is `TRUSTED_UNVERIFIED` or `UNTRUSTED`,

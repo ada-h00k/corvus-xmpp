@@ -582,13 +582,25 @@ async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option
     iq_request(client, Some(to), IqRequest::Get(payload)).await
 }
 
-/// Loads the contact list of the account from the server and makes it the
-/// known contact list. Without this, every contact would look like a pending
-/// message request again after a restart.
+/// True for a domain-only JID on the account's own server or one of its
+/// subdomains, such as `pubsub.example.org` or `upload.example.org` for
+/// `alice@example.org`. Such JIDs are server components, not people.
+fn is_local_service_jid(jid: &BareJid, own_jid: &BareJid) -> bool {
+    if jid.node().is_some() {
+        return false;
+    }
+    let domain = jid.domain().to_string().to_ascii_lowercase();
+    let own_domain = own_jid.domain().to_string().to_ascii_lowercase();
+    domain == own_domain || domain.ends_with(&format!(".{own_domain}"))
+}
+
+/// Roster requests are addressed to the own bare JID. Servers such as ejabberd
+/// then answer from that JID, which is the sender the IQ tracker matches.
 async fn fetch_roster(client: &mut Client, session: &mut Session) -> Result<(), String> {
     let query = Element::from_str("<query xmlns='jabber:iq:roster'/>")
         .map_err(|e| format!("cannot build the roster query: {e}"))?;
-    let Some(payload) = iq_request(client, None, IqRequest::Get(query)).await? else {
+    let self_jid = Jid::from(session.own_jid.clone());
+    let Some(payload) = iq_request(client, Some(self_jid), IqRequest::Get(query)).await? else {
         return Ok(());
     };
     let roster =
@@ -609,6 +621,17 @@ fn apply_roster(session: &mut Session, roster: &Roster) -> bool {
             continue;
         }
         let key = envelope::direct_key(&jid);
+        // Server components such as the pubsub service are not chat contacts,
+        // even if the server keeps a roster entry for their presence
+        // subscription.
+        if is_local_service_jid(&item.jid, &session.own_jid) {
+            let removed_contact = session.contacts.remove(&key).is_some();
+            let removed_pending = session.pending_requests.remove(&key).is_some();
+            if removed_contact || removed_pending {
+                changed = true;
+            }
+            continue;
+        }
         if item.subscription == Subscription::Remove {
             let removed_contact = session.contacts.remove(&key).is_some();
             let removed_pending = session.pending_requests.remove(&key).is_some();
@@ -634,7 +657,11 @@ fn apply_roster(session: &mut Session, roster: &Roster) -> bool {
 
 /// Adds the contact to the server-side roster (RFC 6121). The server answers
 /// with a roster push and the IQ result.
-async fn add_roster_item(client: &mut Client, jid_str: &str) -> Result<(), String> {
+async fn add_roster_item(
+    client: &mut Client,
+    own_jid: &BareJid,
+    jid_str: &str,
+) -> Result<(), String> {
     let jid: BareJid = jid_str
         .parse()
         .map_err(|e| format!("not a valid Jabber ID {jid_str:?}: {e}"))?;
@@ -643,7 +670,8 @@ async fn add_roster_item(client: &mut Client, jid_str: &str) -> Result<(), Strin
         attachments::xml_escape_attr(jid.as_str())
     ))
     .map_err(|e| format!("cannot build the roster item: {e}"))?;
-    iq_request(client, None, IqRequest::Set(query)).await?;
+    let self_jid = Jid::from(own_jid.clone());
+    iq_request(client, Some(self_jid), IqRequest::Set(query)).await?;
     Ok(())
 }
 
@@ -654,7 +682,7 @@ async fn ensure_contact(client: &mut Client, session: &mut Session, jid_str: &st
     let key = envelope::direct_key(jid_str);
     let known = session.contacts.contains_key(&key);
     if !known {
-        if let Err(e) = add_roster_item(client, jid_str).await {
+        if let Err(e) = add_roster_item(client, &session.own_jid, jid_str).await {
             eprintln!("corvus-xmpp: cannot add {jid_str} to the contact list: {e}");
         }
         if let Ok(jid) = jid_str.parse::<BareJid>() {
@@ -2065,7 +2093,23 @@ async fn handle_rpc(
                 .parse()
                 .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
             let key = envelope::direct_key(&jid_str);
-            add_roster_item(client, &jid_str)
+            if is_local_service_jid(&jid, &session.own_jid) {
+                // A server component is not a chat contact; confirm its
+                // presence subscription only and drop any stale request.
+                session.pending_requests.remove(&key);
+                session.contacts.remove(&key);
+                client
+                    .send_stanza(
+                        Presence::subscribed()
+                            .with_to(Jid::from(jid.clone()))
+                            .into(),
+                    )
+                    .await
+                    .map_err(|e| format!("cannot accept the contact request from {jid}: {e}"))?;
+                session.notify("contactsChanged", json!({}));
+                return Ok(json!({}));
+            }
+            add_roster_item(client, &session.own_jid, &jid_str)
                 .await
                 .map_err(|e| format!("cannot add the contact {jid} to the roster: {e}"))?;
             session.pending_requests.remove(&key);
@@ -2343,19 +2387,28 @@ fn receive_key_only_followup(
     Ok(())
 }
 
+fn is_ignored_message_type(message: &XmppMessage) -> bool {
+    matches!(message.type_, MessageType::Error | MessageType::Headline)
+}
+
 async fn handle_message(
     client: &mut Client,
     session: &mut Session,
     message: XmppMessage,
 ) -> Result<(), String> {
     let is_groupchat = matches!(message.type_, MessageType::Groupchat);
-    if matches!(message.type_, MessageType::Error) {
+    if is_ignored_message_type(&message) {
         return Ok(());
     }
     let from = message
         .from
         .clone()
         .ok_or_else(|| "message has no sender".to_string())?;
+    // Event notifications from server components (for example the pubsub
+    // service) are not chat messages and must not create message requests.
+    if !is_groupchat && is_local_service_jid(&from.to_bare(), &session.own_jid) {
+        return Ok(());
+    }
     if is_groupchat {
         handle_room_message(client, session, &message, &from).await
     } else {
@@ -2926,7 +2979,26 @@ async fn handle_presence(
         session.notify_rooms_changed();
     }
     if presence.type_ == PresenceType::Subscribe {
-        if let Some(jid) = record_subscription_request(session, presence) {
+        let service = presence
+            .from
+            .as_ref()
+            .map(|from| from.to_bare())
+            .filter(|bare| is_local_service_jid(bare, &session.own_jid));
+        if let Some(bare) = service {
+            // Server components such as pubsub subscribe to our presence; they
+            // are not people, so confirm automatically without a message
+            // request or a roster contact.
+            let key = envelope::direct_key(&bare.to_string().to_lowercase());
+            let removed = session.pending_requests.remove(&key).is_some()
+                || session.contacts.remove(&key).is_some();
+            if removed {
+                session.notify("contactsChanged", json!({}));
+            }
+            client
+                .send_stanza(Presence::subscribed().with_to(Jid::from(bare)).into())
+                .await
+                .map_err(|e| format!("cannot confirm the subscription: {e}"))?;
+        } else if let Some(jid) = record_subscription_request(session, presence) {
             client
                 .send_stanza(Presence::subscribed().with_to(Jid::from(jid)).into())
                 .await
@@ -3022,17 +3094,46 @@ mod tests {
         );
         assert!(session.pending_requests.is_empty());
 
-        // A subscription request from a domain-only service JID is a pending
-        // contact request too, and can be accepted or declined.
-        let service: Jid = "pubsub.example.org".parse().expect("service jid");
+        // A subscription request from a remote domain-only service JID is a
+        // pending contact request too, and can be accepted or declined.
+        let service: Jid = "pubsub.other.example".parse().expect("service jid");
         let service_presence = Presence::subscribe().with_from(service);
         assert!(record_subscription_request(&mut session, &service_presence).is_none());
-        let service_key = envelope::direct_key("pubsub.example.org");
+        let service_key = envelope::direct_key("pubsub.other.example");
         assert!(session.pending_requests.contains_key(&service_key));
         assert_eq!(
             accounts::normalize_contact_jid("pubsub.example.org").expect("a contact JID"),
             "pubsub.example.org"
         );
+    }
+
+    #[test]
+    fn local_server_components_are_not_chat_contacts() {
+        let own: BareJid = "alice@draugr.de".parse().expect("own jid");
+        assert!(is_local_service_jid(
+            &"pubsub.draugr.de".parse().expect("service jid"),
+            &own
+        ));
+        assert!(is_local_service_jid(
+            &"draugr.de".parse().expect("domain jid"),
+            &own
+        ));
+        assert!(!is_local_service_jid(
+            &"bot@draugr.de".parse().expect("user jid"),
+            &own
+        ));
+        assert!(!is_local_service_jid(
+            &"pubsub.example.org".parse().expect("remote jid"),
+            &own
+        ));
+        assert!(!is_local_service_jid(
+            &"notdraugr.de".parse().expect("other domain"),
+            &own
+        ));
+        assert!(is_ignored_message_type(&XmppMessage::headline(None)));
+        assert!(is_ignored_message_type(&XmppMessage::error(None)));
+        assert!(!is_ignored_message_type(&XmppMessage::chat(None)));
+        assert!(!is_ignored_message_type(&XmppMessage::normal(None)));
     }
 
     #[test]
@@ -3510,12 +3611,17 @@ mod tests {
         session
             .pending_requests
             .insert(alice_key.clone(), "alice@example.org".into());
+        let service_key = envelope::direct_key("pubsub.example.org");
+        session
+            .pending_requests
+            .insert(service_key.clone(), "pubsub.example.org".into());
         let roster = Roster::try_from(
             Element::from_str(
                 "<query xmlns='jabber:iq:roster'>\
                  <item jid='Alice@Example.org' subscription='both'/>\
                  <item jid='carol@example.org' subscription='none' ask='subscribe'/>\
                  <item jid='dave@example.org' subscription='none'/>\
+                 <item jid='pubsub.example.org' subscription='from'/>\
                  </query>",
             )
             .expect("roster xml"),
@@ -3525,6 +3631,8 @@ mod tests {
         assert!(session.contacts.contains_key(&alice_key));
         assert!(session.contacts.contains_key(&bob_key));
         assert!(session.pending_requests.is_empty());
+        // The local pubsub service stays invisible as a contact or request.
+        assert!(!session.contacts.contains_key(&service_key));
         // An item without subscription and without an outgoing request does
         // not become a visible contact.
         assert!(!session

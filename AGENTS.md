@@ -57,8 +57,12 @@ and `corvus-irc` (IRC). Read [README.md](README.md) first.
   at login, applies roster pushes, and adds a direct peer to the roster with
   `presence subscribe` on `send` and `acceptContact`. Unknown direct senders
   are pending requests (`isHidden: true` in `listContacts`), never silently
-  accepted contacts. OMEMO 2 SCE envelopes must name the same sender as the
-  XMPP stanza.
+  accepted contacts. Server components on the account's own server or its
+  subdomains (domain-only JIDs such as `pubsub.example.org` or
+  `upload.example.org`) are not contacts or requests: the backend confirms
+  their presence subscriptions, hides their roster items and ignores their
+  messages. OMEMO 2 SCE envelopes must name the same sender as the XMPP
+  stanza.
 - `listIdentities` exposes stored device fingerprints (`number`, `uuid`,
   `fingerprint`, `trustLevel`, `addedTimestamp`). `safetyNumber` is empty.
 - `send` without `allowPlaintext: true` tries OMEMO first and fails with
