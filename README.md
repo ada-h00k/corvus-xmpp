@@ -22,7 +22,8 @@ One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 | Attachments (XEP-0363 HTTP Upload, XEP-0447/0448 file sharing, XEP-0454 `aesgcm://`) | yes, encrypted with OMEMO, direct OMEMO 0.3 and confirmed plaintext |
 | Plaintext send only with explicit permission | yes |
 | Reconnect with backoff and re-join of rooms | yes |
-| Reactions, edits, receipts, typing, polls, avatars | no |
+| Own profile avatar (XEP-0084 PEP, vCard photo as fallback) | yes |
+| Reactions, edits, receipts, typing, polls | no |
 | History from before the backend was started | no |
 
 A feature Corvus asks for that is not in the list above is answered with an
@@ -129,9 +130,18 @@ tell the server to close the session.
   `isHidden: true`), `listPublicRooms` (rooms of the server's MUC service),
   `joinRoom` (`roomId`, optional `nick` and `name`), `createRoom` (`name`,
   optional `topic` and `nick`), `leaveRoom`,
-  `getProfile`, `getAvatar`, `listIdentities`, `getAttachment` /
+  `getProfile` (returns `name`, `displayName`, `account` and the own avatar as
+  base64 `avatar` when one is published), `updateProfile` (`avatar` is a path
+  to a PNG image up to 1 MiB; `removeAvatar: true` disables the avatar),
+  `getAvatar`, `listIdentities`, `getAttachment` /
   `downloadAttachment` (`id`, returns `{"data": "<base64>"}`),
   `deleteAttachment` (`id`)
+- avatars are published with XEP-0084 on the PEP nodes
+  `urn:xmpp:avatar:data` and `urn:xmpp:avatar:metadata` (item id is the SHA-1
+  hash of the PNG). Servers with `mod_avatar` (ejabberd) mirror this into the
+  vCard for XEP-0153 clients; `getProfile` reads PEP first and falls back to
+  the vCard photo. Corvus scales the chosen picture to at most 96 px and sends
+  it as PNG
 - envelopes from attachments carry `dataMessage.attachments` entries with
   `id`, `contentType`, `filename`, `size` and optional `width` / `height`
 - known contacts are kept in the server contact list (roster): the backend

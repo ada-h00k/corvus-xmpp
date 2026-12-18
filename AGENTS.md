@@ -65,6 +65,11 @@ and `corvus-irc` (IRC). Read [README.md](README.md) first.
   stanza.
 - `listIdentities` exposes stored device fingerprints (`number`, `uuid`,
   `fingerprint`, `trustLevel`, `addedTimestamp`). `safetyNumber` is empty.
+- The own profile avatar is published with XEP-0084 on the PEP nodes
+  `urn:xmpp:avatar:data` and `urn:xmpp:avatar:metadata` (PNG, item id = SHA-1
+  hash). `updateProfile` takes `avatar` (path to a PNG) or `removeAvatar: true`;
+  `getProfile` returns the own avatar as base64 `avatar` and falls back to the
+  vCard photo when PEP has none.
 - `send` without `allowPlaintext: true` tries OMEMO first and fails with
   `plaintext confirmation required: <reason>` when no usable OMEMO device
   exists. With `allowPlaintext: true` it falls back to plaintext only when

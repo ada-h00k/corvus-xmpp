@@ -27,17 +27,23 @@ use omemo_pep::{
 };
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use xmpp_parsers::avatar::{Data as AvatarData, Info as AvatarInfo, Metadata as AvatarMetadata};
+use xmpp_parsers::hashes::Sha1HexAttribute;
 use xmpp_parsers::iq::Iq;
 use xmpp_parsers::message::{Lang, Message as XmppMessage, MessageType};
 use xmpp_parsers::minidom::Element;
 use xmpp_parsers::ns;
 use xmpp_parsers::presence::{Presence, Type as PresenceType};
+use xmpp_parsers::pubsub::pubsub::{Item, Items, PubSub, Publish};
+use xmpp_parsers::pubsub::{ItemId, NodeName};
 use xmpp_parsers::roster::{Ask, Roster, Subscription};
+use xmpp_parsers::vcard::VCard;
 
 const REPLENISH_TARGET: u32 = 100;
 const OPK_REFILL_THRESHOLD: u32 = 50;
@@ -2152,12 +2158,277 @@ async fn handle_rpc(
             Ok(json!({}))
         }
         "listIdentities" => list_identities(session, params),
-        "getProfile" => Ok(json!({
-            "name": session.own_jid_str,
-            "account": session.own_jid_str,
-        })),
+        "getProfile" => {
+            let mut profile = json!({
+                "name": session.own_jid_str,
+                "displayName": session.own_jid_str,
+                "account": session.own_jid_str,
+            });
+            match fetch_own_avatar(client, &session.own_jid).await {
+                Ok(Some(bytes)) => {
+                    profile["avatar"] =
+                        json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("corvus-xmpp: cannot read the profile avatar: {e}"),
+            }
+            Ok(profile)
+        }
+        "updateProfile" => update_profile(client, session, params).await,
         "getAvatar" => Ok(json!({})),
         other => Err(format!("method {other:?} is not supported in XMPP chats")),
+    }
+}
+
+const MAX_AVATAR_BYTES: usize = 1024 * 1024;
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn png_dimensions(bytes: &[u8]) -> Result<(u16, u16), String> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("the avatar is not a PNG image".into());
+    }
+    if &bytes[12..16] != b"IHDR" {
+        return Err("the PNG image has no header".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err("the PNG image has invalid dimensions".into());
+    }
+    Ok((width as u16, height as u16))
+}
+
+fn avatar_metadata(
+    bytes: &[u8],
+    width: u16,
+    height: u16,
+) -> Result<(String, AvatarMetadata), String> {
+    let hash = sha1_hex(bytes);
+    let id: Sha1HexAttribute = hash
+        .parse()
+        .map_err(|e| format!("cannot format the avatar hash: {e}"))?;
+    let metadata = AvatarMetadata {
+        infos: vec![AvatarInfo {
+            bytes: bytes.len() as u32,
+            width: Some(width),
+            height: Some(height),
+            id,
+            type_: "image/png".to_string(),
+            url: None,
+        }],
+    };
+    Ok((hash, metadata))
+}
+
+async fn publish_avatar_node(
+    client: &mut Client,
+    own_jid: &BareJid,
+    node: &str,
+    item_id: Option<String>,
+    payload: Element,
+) -> Result<(), String> {
+    let pubsub = PubSub::Publish {
+        publish: Publish {
+            node: NodeName(node.to_owned()),
+            items: vec![Item {
+                id: item_id.map(ItemId),
+                publisher: None,
+                payload: Some(payload),
+            }],
+        },
+        publish_options: None,
+    };
+    iq_request(
+        client,
+        Some(Jid::from(own_jid.clone())),
+        IqRequest::Set(Element::from(pubsub)),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn update_profile(
+    client: &mut Client,
+    session: &Session,
+    params: &Value,
+) -> Result<Value, String> {
+    let remove = params
+        .get("removeAvatar")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if remove {
+        let metadata = AvatarMetadata { infos: vec![] };
+        publish_avatar_node(
+            client,
+            &session.own_jid,
+            ns::AVATAR_METADATA,
+            None,
+            metadata.into(),
+        )
+        .await?;
+        return Ok(json!({}));
+    }
+    let path =
+        param(params, &["avatar"]).ok_or("only the avatar can be changed in the XMPP profile")?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("cannot read the avatar image {path:?}: {e}"))?;
+    if bytes.is_empty() {
+        return Err("the avatar image is empty".into());
+    }
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err("the avatar image is too large (maximum 1 MiB)".into());
+    }
+    let (width, height) = png_dimensions(&bytes)?;
+    let (hash, metadata) = avatar_metadata(&bytes, width, height)?;
+    let data = AvatarData { data: bytes };
+    publish_avatar_node(
+        client,
+        &session.own_jid,
+        ns::AVATAR_DATA,
+        Some(hash.clone()),
+        data.into(),
+    )
+    .await?;
+    publish_avatar_node(
+        client,
+        &session.own_jid,
+        ns::AVATAR_METADATA,
+        Some(hash),
+        metadata.into(),
+    )
+    .await?;
+    Ok(json!({}))
+}
+
+async fn fetch_pep_items(
+    client: &mut Client,
+    own_jid: &BareJid,
+    request: PubSub,
+) -> Result<Items, String> {
+    let payload = iq_request(
+        client,
+        Some(Jid::from(own_jid.clone())),
+        IqRequest::Get(Element::from(request)),
+    )
+    .await?
+    .ok_or("the server sent an empty answer")?;
+    match PubSub::try_from(payload).map_err(|e| format!("cannot read the pubsub answer: {e:?}"))? {
+        PubSub::Items(items) => Ok(items),
+        _ => Err("the server sent an unexpected pubsub answer".into()),
+    }
+}
+
+async fn fetch_pep_avatar(
+    client: &mut Client,
+    own_jid: &BareJid,
+) -> Result<Option<Vec<u8>>, String> {
+    let metadata_items = fetch_pep_items(
+        client,
+        own_jid,
+        PubSub::Items(Items {
+            max_items: Some(1),
+            node: NodeName(ns::AVATAR_METADATA.to_owned()),
+            subid: None,
+            items: vec![],
+        }),
+    )
+    .await?;
+    let mut chosen: Option<String> = None;
+    let mut fallback: Option<String> = None;
+    for item in metadata_items.items.iter().rev() {
+        let Some(payload) = item.payload.as_ref() else {
+            continue;
+        };
+        let Ok(metadata) = AvatarMetadata::try_from(payload.clone()) else {
+            continue;
+        };
+        for info in metadata.infos {
+            if info.url.is_some() {
+                continue;
+            }
+            let id = info.id.to_hex();
+            if info.type_ == "image/png" {
+                chosen = Some(id);
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some(id);
+            }
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+    let Some(id) = chosen.or(fallback) else {
+        return Ok(None);
+    };
+    let data_items = fetch_pep_items(
+        client,
+        own_jid,
+        PubSub::Items(Items {
+            max_items: None,
+            node: NodeName(ns::AVATAR_DATA.to_owned()),
+            subid: None,
+            items: vec![Item {
+                id: Some(ItemId(id.clone())),
+                publisher: None,
+                payload: None,
+            }],
+        }),
+    )
+    .await?;
+    let Some(item) = data_items.items.first() else {
+        return Ok(None);
+    };
+    let Some(payload) = item.payload.as_ref() else {
+        return Ok(None);
+    };
+    let data = AvatarData::try_from(payload.clone())
+        .map_err(|e| format!("cannot read the avatar data: {e:?}"))?;
+    if sha1_hex(&data.data) != id {
+        return Err("the avatar data does not match its hash".into());
+    }
+    Ok(Some(data.data))
+}
+
+async fn fetch_vcard_avatar(
+    client: &mut Client,
+    own_jid: &BareJid,
+) -> Result<Option<Vec<u8>>, String> {
+    let query = Element::from_str("<vCard xmlns='vcard-temp'/>")
+        .map_err(|e| format!("cannot build the vCard query: {e}"))?;
+    let Some(payload) = iq_request(
+        client,
+        Some(Jid::from(own_jid.clone())),
+        IqRequest::Get(query),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let vcard = VCard::try_from(payload).map_err(|e| format!("cannot read the vCard: {e}"))?;
+    Ok(vcard
+        .photo
+        .map(|photo| photo.binval.data)
+        .filter(|data| !data.is_empty()))
+}
+
+async fn fetch_own_avatar(
+    client: &mut Client,
+    own_jid: &BareJid,
+) -> Result<Option<Vec<u8>>, String> {
+    match fetch_pep_avatar(client, own_jid).await {
+        Ok(a) => Ok(a),
+        Err(e) => {
+            eprintln!("corvus-xmpp: cannot read the PEP avatar: {e}");
+            fetch_vcard_avatar(client, own_jid).await
+        }
     }
 }
 
@@ -3693,5 +3964,34 @@ mod tests {
         let filtered =
             list_identities(&session, &json!({"number": "bob@example.org"})).expect("filtered");
         assert!(filtered.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn avatar_images_need_a_png_header_with_dimensions() {
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        png.extend_from_slice(&96u32.to_be_bytes());
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        assert_eq!(png_dimensions(&png), Ok((96, 64)));
+        assert!(png_dimensions(b"not an image at all, just bytes").is_err());
+        assert!(png_dimensions(b"\x89PNG\r\n\x1a\n").is_err());
+    }
+
+    #[test]
+    fn avatar_metadata_uses_the_sha1_of_the_image() {
+        let bytes = b"avatar bytes";
+        let (hash, metadata) = avatar_metadata(bytes, 64, 64).expect("metadata");
+        assert_eq!(hash, sha1_hex(bytes));
+        assert_eq!(hash, "a4654634f952c95b523a08c06db0a0ca6a47b85b");
+        let element: Element = metadata.clone().into();
+        let parsed = AvatarMetadata::try_from(element).expect("metadata element");
+        assert_eq!(parsed, metadata);
+        let info = &parsed.infos[0];
+        assert_eq!(info.bytes, bytes.len() as u32);
+        assert_eq!(info.width, Some(64));
+        assert_eq!(info.height, Some(64));
+        assert_eq!(info.type_, "image/png");
+        assert_eq!(info.id.to_hex(), hash);
+        assert_eq!(info.url, None);
     }
 }
