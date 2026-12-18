@@ -12,24 +12,31 @@ use std::path::{Path, PathBuf};
 
 /// `<data>/corvus-xmpp`, following the XDG base directory rules the Qt side
 /// uses for its own history. `CORVUS_XMPP_DATA_DIR` overrides it (used by tests
-/// and unusual setups).
-pub fn root() -> PathBuf {
+/// and unusual setups). There is no shared temporary-directory fallback: a
+/// world-writable path must never hold account data or private keys.
+pub fn root() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("CORVUS_XMPP_DATA_DIR") {
         let path = PathBuf::from(dir);
         if !path.as_os_str().is_empty() {
-            return path;
+            return Ok(path);
         }
     }
     if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
         let path = PathBuf::from(data);
         if !path.as_os_str().is_empty() {
-            return path.join("corvus-xmpp");
+            return Ok(path.join("corvus-xmpp"));
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/share/corvus-xmpp");
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return Ok(path.join(".local/share/corvus-xmpp"));
+        }
     }
-    std::env::temp_dir().join("corvus-xmpp")
+    Err(
+        "cannot find a private data directory: set CORVUS_XMPP_DATA_DIR, XDG_DATA_HOME or HOME"
+            .into(),
+    )
 }
 
 /// A stable, opaque directory name for one account id.
@@ -44,64 +51,69 @@ pub fn directory_name(account: &str) -> String {
 }
 
 /// The directory of one account, whether or not it exists yet.
-pub fn account_dir(account: &str) -> PathBuf {
-    root().join("accounts").join(directory_name(account))
+pub fn account_dir(account: &str) -> Result<PathBuf, String> {
+    Ok(root()?.join("accounts").join(directory_name(account)))
 }
 
 /// The SQLite store for OMEMO identities, sessions and trust.
-pub fn omemo_store_path(account: &str) -> PathBuf {
-    account_dir(account).join("omemo.sqlite")
+pub fn omemo_store_path(account: &str) -> Result<PathBuf, String> {
+    Ok(account_dir(account)?.join("omemo.sqlite"))
 }
 
 /// Directory with attachment metadata and downloaded copies of one account.
-pub fn attachments_dir(account: &str) -> PathBuf {
-    account_dir(account).join("attachments")
+pub fn attachments_dir(account: &str) -> Result<PathBuf, String> {
+    Ok(account_dir(account)?.join("attachments"))
 }
 
 /// Metadata JSON of one attachment (`attachments/<id>.json`).
-pub fn attachment_meta_path(account: &str, id: &str) -> PathBuf {
-    attachments_dir(account).join(format!("{id}.json"))
+pub fn attachment_meta_path(account: &str, id: &str) -> Result<PathBuf, String> {
+    Ok(attachments_dir(account)?.join(format!("{id}.json")))
 }
 
 /// Decrypted attachment copy (`attachments/<id>.bin`).
-pub fn attachment_cache_path(account: &str, id: &str) -> PathBuf {
-    attachments_dir(account).join(format!("{id}.bin"))
+pub fn attachment_cache_path(account: &str, id: &str) -> Result<PathBuf, String> {
+    Ok(attachments_dir(account)?.join(format!("{id}.bin")))
 }
 
 #[cfg(unix)]
-pub fn create_account_dir(account: &str) -> std::io::Result<()> {
+pub fn create_account_dir(account: &str) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let dir = account_dir(account);
+    let dir = account_dir(account)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)?;
+        .create(&dir)
+        .map_err(|e| format!("cannot create the account directory: {e}"))?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot protect the account directory: {e}"))
 }
 
 #[cfg(not(unix))]
-pub fn create_account_dir(account: &str) -> std::io::Result<()> {
-    fs::create_dir_all(account_dir(account))
+pub fn create_account_dir(account: &str) -> Result<(), String> {
+    let dir = account_dir(account)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create the account directory: {e}"))
 }
 
 #[cfg(unix)]
-pub fn create_attachments_dir(account: &str) -> std::io::Result<PathBuf> {
+pub fn create_attachments_dir(account: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     create_account_dir(account)?;
-    let dir = attachments_dir(account);
+    let dir = attachments_dir(account)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        .create(&dir)
+        .map_err(|e| format!("cannot create the attachment directory: {e}"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot protect the attachment directory: {e}"))?;
     Ok(dir)
 }
 
 #[cfg(not(unix))]
-pub fn create_attachments_dir(account: &str) -> std::io::Result<PathBuf> {
+pub fn create_attachments_dir(account: &str) -> Result<PathBuf, String> {
     create_account_dir(account)?;
-    let dir = attachments_dir(account);
-    fs::create_dir_all(&dir)?;
+    let dir = attachments_dir(account)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create the attachment directory: {e}"))?;
     Ok(dir)
 }
 
@@ -153,8 +165,15 @@ pub struct AccountConfig {
     pub password: Option<String>,
 }
 
-/// Trims, parses and lower-cases a bare JID. Resources (`/phone`) are refused:
-/// Corvus accounts are bare JIDs.
+fn parse_bare_jid(raw: &str, trimmed: &str) -> Result<String, String> {
+    let bare: jid::BareJid = trimmed
+        .parse()
+        .map_err(|e| format!("not a valid Jabber ID: {raw:?} ({e})"))?;
+    Ok(bare.to_string().to_lowercase())
+}
+
+/// Trims, parses and lower-cases a bare account JID. Resources (`/phone`) and
+/// domain-only JIDs are refused: Corvus accounts need a local part.
 pub fn normalize_jid(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -171,10 +190,23 @@ pub fn normalize_jid(raw: &str) -> Result<String, String> {
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!("not a valid Jabber ID: {raw:?}"));
     }
-    let bare: jid::BareJid = trimmed
-        .parse()
-        .map_err(|e| format!("not a valid Jabber ID: {raw:?} ({e})"))?;
-    Ok(bare.to_string().to_lowercase())
+    parse_bare_jid(raw, trimmed)
+}
+
+/// Trims, parses and lower-cases a contact or sender JID. XMPP allows
+/// domain-only JIDs for server components such as `pubsub.example.org`.
+pub fn normalize_contact_jid(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("the Jabber ID is empty".into());
+    }
+    if trimmed.contains('/') {
+        return Err(format!("give a bare Jabber ID without a resource: {raw:?}"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("not a valid Jabber ID: {raw:?}"));
+    }
+    parse_bare_jid(raw, trimmed)
 }
 
 /// Trims and checks an explicit server `host:port` override.
@@ -213,9 +245,8 @@ pub fn validate_server(server: &str) -> Result<Option<String>, String> {
 
 /// Stores the account id and the configuration of one account.
 pub fn save_config(config: &AccountConfig) -> Result<(), String> {
-    let dir = account_dir(&config.account);
-    create_account_dir(&config.account)
-        .map_err(|e| format!("cannot create the account directory: {e}"))?;
+    let dir = account_dir(&config.account)?;
+    create_account_dir(&config.account)?;
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("cannot encode the account: {e}"))?;
     write_atomic(&dir.join("account"), config.account.as_bytes())
@@ -226,7 +257,7 @@ pub fn save_config(config: &AccountConfig) -> Result<(), String> {
 
 /// Loads the configuration of one account.
 pub fn load_config(account: &str) -> Result<AccountConfig, String> {
-    let path = account_dir(account).join("config.json");
+    let path = account_dir(account)?.join("config.json");
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("cannot read the account {account:?}: {e}"))?;
     let config: AccountConfig = serde_json::from_str(&text)
@@ -250,7 +281,10 @@ pub fn account_of(dir: &Path) -> Option<String> {
 
 /// Every account with a directory, sorted for stable output.
 pub fn list() -> Vec<String> {
-    let base = root().join("accounts");
+    let Ok(root) = root() else {
+        return Vec::new();
+    };
+    let base = root.join("accounts");
     let Ok(entries) = fs::read_dir(&base) else {
         return Vec::new();
     };
@@ -266,7 +300,7 @@ pub fn list() -> Vec<String> {
 /// Removes the local account, including the OMEMO store. It does not log the
 /// client out on the server.
 pub fn remove(account: &str) -> Result<(), String> {
-    let dir = account_dir(account);
+    let dir = account_dir(account)?;
     if !dir.exists() {
         return Err(format!("no such account: {account}"));
     }
@@ -298,6 +332,23 @@ mod tests {
         assert!(normalize_jid("alice").is_err());
         assert!(normalize_jid("alice@example.org/phone").is_err());
         assert!(normalize_jid("a b@example.org").is_err());
+    }
+
+    #[test]
+    fn contact_jids_may_be_domain_only() {
+        assert_eq!(
+            normalize_contact_jid(" PubSub.Example.ORG ").expect("a contact JID"),
+            "pubsub.example.org"
+        );
+        assert_eq!(
+            normalize_contact_jid(" Alice@Example.org ").expect("a contact JID"),
+            "alice@example.org"
+        );
+        assert!(normalize_contact_jid("").is_err());
+        assert!(normalize_contact_jid("pubsub.example.org/phone").is_err());
+        assert!(normalize_contact_jid("a b@example.org").is_err());
+        assert!(normalize_contact_jid("@example.org").is_err());
+        assert!(normalize_jid("pubsub.example.org").is_err());
     }
 
     #[test]

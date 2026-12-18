@@ -20,13 +20,20 @@ use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::NextTimeout;
+use url::{Host, Url};
 use xmpp_parsers::minidom::Element;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 const DOWNLOAD_LIMIT: u64 = MAX_ATTACHMENT_BYTES as u64 + 64;
+const MAX_ATTACHMENT_REDIRECTS: usize = 5;
+const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
+const MAX_STORED_ATTACHMENTS: usize = 1000;
 
 pub const NS_SFS: &str = "urn:xmpp:sfs:0";
 pub const NS_ESFS: &str = "urn:xmpp:esfs:0";
@@ -239,12 +246,123 @@ pub struct AesGcmUrl {
     pub iv: Vec<u8>,
 }
 
+/// Checks an attachment URL before any HTTP request or request metadata is
+/// accepted: only public HTTPS hosts without embedded credentials are allowed.
+pub fn validate_attachment_url(raw: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid attachment URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("attachment URLs must use https".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("attachment URLs must not contain credentials".into());
+    }
+    if parsed.port() == Some(0) {
+        return Err("the attachment URL has an invalid port".into());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "the attachment URL has no host".to_string())?;
+    match host {
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err("the attachment URL points to a local host".into());
+            }
+        }
+        Host::Ipv4(ip) => {
+            if !is_public_ip(IpAddr::V4(ip)) {
+                return Err("the attachment URL points to a private address".into());
+            }
+        }
+        Host::Ipv6(ip) => {
+            if !is_public_ip(IpAddr::V6(ip)) {
+                return Err("the attachment URL points to a private address".into());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// True for globally routable unicast addresses. Loopback, private, link-local,
+/// shared, multicast, documentation and reserved ranges are refused so peer
+/// supplied attachment URLs cannot make the backend reach local services.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_ipv4(ip),
+        IpAddr::V6(ip) => is_public_ipv6(ip),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (b & 0xC0) == 64)
+        || (a == 169 && b == 254)
+        || (a == 172 && (b & 0xF0) == 16)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b & 0xFE) == 18)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let first = ip.segments()[0];
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || (first & 0xFE00) == 0xFC00
+        || (first & 0xFFC0) == 0xFE80
+        || (first & 0xFF00) == 0xFF00
+        || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0DB8))
+}
+
+/// Resolves names with the system resolver and drops every non-public address,
+/// so a hostname that resolves to loopback or a LAN address is refused.
+#[derive(Debug, Default)]
+struct PublicOnlyResolver {
+    inner: DefaultResolver,
+}
+
+impl Resolver for PublicOnlyResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.inner.resolve(uri, config, timeout)?;
+        let mut out = self.empty();
+        for addr in resolved.iter() {
+            if is_public_ip(addr.ip()) {
+                let _ = out.try_push(*addr);
+            }
+        }
+        if out.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
 /// Builds `aesgcm://host/path#<iv-hex><key-hex>` from an HTTPS upload URL.
 pub fn aesgcm_url_from(url: &str, key: &[u8], iv: &[u8]) -> Result<String, String> {
+    validate_attachment_url(url)?;
     let rest = url
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| "the upload URL is not HTTP(S)".to_string())?;
+        .ok_or_else(|| "the upload URL must use https".to_string())?;
     if rest.is_empty() || rest.contains('#') {
         return Err("the upload URL is invalid".into());
     }
@@ -274,11 +392,9 @@ pub fn parse_aesgcm_url(raw: &str) -> Option<AesGcmUrl> {
     if iv.len() != 12 || key.len() != 32 {
         return None;
     }
-    Some(AesGcmUrl {
-        url: format!("https://{host_path}"),
-        key,
-        iv,
-    })
+    let url = format!("https://{host_path}");
+    validate_attachment_url(&url).ok()?;
+    Some(AesGcmUrl { url, key, iv })
 }
 
 // ---------------------------------------------------------------------- XML
@@ -483,12 +599,16 @@ fn percent_decode_path(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0);
+            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0);
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -497,10 +617,7 @@ fn percent_decode_path(raw: &str) -> String {
 }
 
 fn filename_from_url(url: &str) -> String {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
+    let rest = url.strip_prefix("https://").unwrap_or(url);
     let without_fragment = rest.split('#').next().unwrap_or(rest);
     let without_query = without_fragment
         .split('?')
@@ -610,6 +727,12 @@ fn child_u32(element: &Element, name: &str) -> Option<u32> {
     child_text(element, name).and_then(|text| text.parse().ok())
 }
 
+fn valid_sha256_b64(text: &str) -> bool {
+    B64.decode(text.trim())
+        .map(|bytes| bytes.len() == 32)
+        .unwrap_or(false)
+}
+
 struct ParsedEncryptedSource {
     cipher: String,
     key: Vec<u8>,
@@ -627,10 +750,8 @@ fn parse_encrypted_source(element: &Element) -> Option<ParsedEncryptedSource> {
         .find(|c| {
             c.name() == "hash" && c.ns().as_str() == NS_HASHES && c.attr("algo") == Some("sha-256")
         })
-        .and_then(|hash| {
-            let text = hash.text().trim().to_owned();
-            (!text.is_empty()).then_some(text)
-        });
+        .map(|hash| hash.text().trim().to_owned())
+        .filter(|text| valid_sha256_b64(text));
     let sources = find_child(element, "sources", NS_SFS)?;
     let url = sources
         .children()
@@ -639,6 +760,7 @@ fn parse_encrypted_source(element: &Element) -> Option<ParsedEncryptedSource> {
         .map(str::trim)
         .filter(|u| !u.is_empty())?
         .to_owned();
+    validate_attachment_url(&url).ok()?;
     Some(ParsedEncryptedSource {
         cipher,
         key,
@@ -673,7 +795,7 @@ fn parse_sfs_attachment(element: &Element) -> Option<ParsedAttachment> {
             c.name() == "hash" && c.ns().as_str() == NS_HASHES && c.attr("algo") == Some("sha-256")
         })
         .map(|hash| hash.text().trim().to_owned())
-        .filter(|text| B64.decode(text).is_ok());
+        .filter(|text| valid_sha256_b64(text));
 
     let sources = find_child(element, "sources", NS_SFS)?;
     let mut encrypted: Vec<ParsedEncryptedSource> = Vec::new();
@@ -685,6 +807,7 @@ fn parse_sfs_attachment(element: &Element) -> Option<ParsedAttachment> {
                     .attr("target")
                     .map(str::trim)
                     .filter(|u| !u.is_empty())
+                    .filter(|u| validate_attachment_url(u).is_ok())
                 {
                     plain_urls.push(url.to_owned());
                 }
@@ -701,6 +824,15 @@ fn parse_sfs_attachment(element: &Element) -> Option<ParsedAttachment> {
         .iter()
         .find(|source| is_supported_cipher(&source.cipher))
         .or_else(|| encrypted.first());
+    if let Some(source) = selected {
+        // AES-256-CBC is unauthenticated. The sender-authenticated plaintext
+        // SHA-256 hash is mandatory so tampered plaintext is always detected
+        // after decryption. A ciphertext hash is optional (QXmpp/Kaidan does
+        // not send one) and is checked when present.
+        if source.cipher == CIPHER_AES256_CBC && sha256_b64.is_none() {
+            return None;
+        }
+    }
     let (url, cipher, key, iv, encrypted_sha256_b64) = if let Some(source) = selected {
         (
             source.url.clone(),
@@ -884,7 +1016,11 @@ pub fn parse_and_store(account: &str, content: &str) -> (String, Vec<IncomingAtt
         return (String::new(), Vec::new(), true);
     }
     let mut metas = Vec::new();
-    for attachment in parsed.attachments {
+    for attachment in parsed
+        .attachments
+        .into_iter()
+        .take(MAX_ATTACHMENTS_PER_MESSAGE)
+    {
         match store_record(account, &attachment.record) {
             Ok(()) => metas.push(attachment.meta),
             Err(e) => eprintln!("corvus-xmpp: cannot store attachment metadata: {e}"),
@@ -896,10 +1032,52 @@ pub fn parse_and_store(account: &str, content: &str) -> (String, Vec<IncomingAtt
 fn store_record(account: &str, record: &AttachmentRecord) -> Result<(), String> {
     accounts::create_attachments_dir(account)
         .map_err(|e| format!("cannot create the attachment directory: {e}"))?;
+    prune_attachment_records(account, MAX_STORED_ATTACHMENTS.saturating_sub(1))?;
     let json = serde_json::to_vec_pretty(record)
         .map_err(|e| format!("cannot encode the attachment metadata: {e}"))?;
-    accounts::write_private(&accounts::attachment_meta_path(account, &record.id), &json)
+    let meta_path = accounts::attachment_meta_path(account, &record.id)?;
+    accounts::write_private(&meta_path, &json)
         .map_err(|e| format!("cannot store the attachment metadata: {e}"))
+}
+
+/// Keeps the number of stored attachment records bounded. Attacker supplied
+/// messages must not grow the account directory without limit.
+fn prune_attachment_records(account: &str, max_keep: usize) -> Result<(), String> {
+    let dir = accounts::attachments_dir(account)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read the attachment directory: {error}")),
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .map(|path| {
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (modified, path)
+        })
+        .collect();
+    if files.len() <= max_keep {
+        return Ok(());
+    }
+    files.sort_by_key(|(modified, path)| (*modified, path.clone()));
+    let remove_count = files.len() - max_keep;
+    for (_, path) in files.into_iter().take(remove_count) {
+        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+            let _ = std::fs::remove_file(dir.join(format!("{stem}.bin")));
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("cannot prune old attachment metadata: {error}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------- XEP-0363 IQ
@@ -988,6 +1166,8 @@ pub fn parse_slot_xml(xml: &str) -> Result<UploadSlot, String> {
     let get = find_child(&element, "get", NS_UPLOAD).ok_or("the upload slot has no get URL")?;
     let put_url = put.attr("url").ok_or("the upload slot put has no URL")?;
     let get_url = get.attr("url").ok_or("the upload slot get has no URL")?;
+    validate_attachment_url(put_url)?;
+    validate_attachment_url(get_url)?;
     let mut headers = Vec::new();
     for header in put.children() {
         if header.name() != "header" || header.ns().as_str() != NS_UPLOAD {
@@ -1017,8 +1197,16 @@ pub fn slot_request_xml(filename: &str, size: u64, content_type: &str) -> String
 fn http_agent(timeout: Duration) -> Result<ureq::Agent, String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build();
-    Ok(config.new_agent())
+    Ok(ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicOnlyResolver::default(),
+    ))
 }
 
 pub fn http_put(
@@ -1027,8 +1215,11 @@ pub fn http_put(
     content_type: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
+    let target = validate_attachment_url(url)?;
     let agent = http_agent(Duration::from_secs(120))?;
-    let mut request = agent.put(url).header("Content-Type", content_type);
+    let mut request = agent
+        .put(target.as_str())
+        .header("Content-Type", content_type);
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
         if matches!(lower.as_str(), "content-type" | "content-length" | "host") {
@@ -1050,20 +1241,45 @@ pub fn http_put(
 
 pub fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
     let agent = http_agent(Duration::from_secs(120))?;
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("cannot download the attachment: {e}"))?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(DOWNLOAD_LIMIT)
-        .read_to_vec()
-        .map_err(|e| format!("cannot read the attachment download: {e}"))?;
-    if bytes.len() as u64 > DOWNLOAD_LIMIT {
-        return Err("the attachment is too large".into());
+    let mut current = validate_attachment_url(url)?;
+    for redirects in 0..=MAX_ATTACHMENT_REDIRECTS {
+        let mut response = agent
+            .get(current.as_str())
+            .call()
+            .map_err(|e| format!("cannot download the attachment: {e}"))?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if redirects == MAX_ATTACHMENT_REDIRECTS {
+                return Err("too many redirects while downloading the attachment".into());
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or("the attachment redirect has no location")?;
+            let next = current
+                .join(location)
+                .map_err(|e| format!("invalid attachment redirect: {e}"))?;
+            current = validate_attachment_url(next.as_str())?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("the attachment server answered with HTTP {status}"));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(DOWNLOAD_LIMIT)
+            .read_to_vec()
+            .map_err(|e| format!("cannot read the attachment download: {e}"))?;
+        if bytes.len() as u64 > DOWNLOAD_LIMIT {
+            return Err("the attachment is too large".into());
+        }
+        return Ok(bytes);
     }
-    Ok(bytes)
+    Err("too many redirects while downloading the attachment".into())
 }
 
 // ------------------------------------------------------------- local storage
@@ -1073,16 +1289,19 @@ pub fn load_attachment(account: &str, id: &str) -> Result<Vec<u8>, String> {
     if !is_valid_attachment_id(id) {
         return Err(format!("not a valid attachment id {id:?}"));
     }
-    let cache_path = accounts::attachment_cache_path(account, id);
+    let cache_path = accounts::attachment_cache_path(account, id)?;
     if cache_path.is_file() {
         return std::fs::read(&cache_path)
             .map_err(|e| format!("cannot read the cached attachment: {e}"));
     }
-    let meta_path = accounts::attachment_meta_path(account, id);
+    let meta_path = accounts::attachment_meta_path(account, id)?;
     let text =
         std::fs::read_to_string(&meta_path).map_err(|e| format!("unknown attachment {id}: {e}"))?;
     let record: AttachmentRecord = serde_json::from_str(&text)
         .map_err(|e| format!("the attachment metadata is damaged: {e}"))?;
+    if record.cipher.as_deref() == Some(CIPHER_AES256_CBC) && record.sha256_b64.is_none() {
+        return Err("the AES-256-CBC attachment has no plaintext integrity hash".into());
+    }
     let ciphertext = download_bytes(&record.url)?;
     if let Some(hash) = &record.encrypted_sha256_b64 {
         verify_sha256(&ciphertext, hash)
@@ -1128,8 +1347,8 @@ pub fn delete_attachment(account: &str, id: &str) -> Result<(), String> {
         return Err(format!("not a valid attachment id {id:?}"));
     }
     for path in [
-        accounts::attachment_meta_path(account, id),
-        accounts::attachment_cache_path(account, id),
+        accounts::attachment_meta_path(account, id)?,
+        accounts::attachment_cache_path(account, id)?,
     ] {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -1476,5 +1695,98 @@ mod tests {
         let mut gif = b"GIF89a".to_vec();
         gif.extend_from_slice(&[10, 0, 20, 0]);
         assert_eq!(image_dimensions(&gif, "image/gif"), Some((10, 20)));
+    }
+
+    #[test]
+    fn percent_decoding_never_panics_on_unicode() {
+        assert_eq!(percent_decode_path("%€"), "%€");
+        assert_eq!(percent_decode_path("%C3%A9"), "é");
+        assert_eq!(percent_decode_path("a%2"), "a%2");
+        assert_eq!(percent_decode_path("%zz"), "%zz");
+    }
+
+    #[test]
+    fn attachment_urls_must_be_public_https() {
+        assert!(validate_attachment_url("https://upload.example.org/f/a").is_ok());
+        for bad in [
+            "http://upload.example.org/f/a",
+            "https://localhost/f/a",
+            "https://127.0.0.1/f/a",
+            "https://10.0.0.1/f/a",
+            "https://192.168.1.1/f/a",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/f/a",
+            "https://[fe80::1]/f/a",
+            "https://[fc00::1]/f/a",
+            "https://user:pass@upload.example.org/f/a",
+            "aesgcm://upload.example.org/f/a#0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            assert!(validate_attachment_url(bad).is_err(), "must reject {bad}");
+        }
+        assert!(parse_aesgcm_url(&format!("aesgcm://127.0.0.1/f/a#{}", "00".repeat(44))).is_none());
+    }
+
+    #[test]
+    fn upload_slots_reject_insecure_urls() {
+        let slot = "<slot xmlns='urn:xmpp:http:upload:0'>\
+             <put url='http://127.0.0.1/put/1'/>\
+             <get url='https://upload.example.org/f/1'/></slot>";
+        assert!(parse_slot_xml(slot).is_err());
+        let slot = "<slot xmlns='urn:xmpp:http:upload:0'>\
+             <put url='https://upload.example.org/put/1'/>\
+             <get url='https://192.168.0.1/f/1'/></slot>";
+        assert!(parse_slot_xml(slot).is_err());
+    }
+
+    #[test]
+    fn cbc_sfs_requires_plaintext_hash_and_checks_optional_ciphertext_hash() {
+        let key = [7u8; 32];
+        let block_iv = [9u8; 16];
+        let ciphertext = encrypt_cbc(b"secret", &key, &block_iv).expect("encrypt");
+        let mut iv = [0u8; 32];
+        iv[..16].copy_from_slice(&block_iv);
+        iv[16..].fill(0xA5);
+        let build = |plain_hash: &str, cipher_hash: &str| {
+            let hash = if cipher_hash.is_empty() {
+                String::new()
+            } else {
+                format!("<hash xmlns='{NS_HASHES}' algo='sha-256'>{cipher_hash}</hash>")
+            };
+            format!(
+                "<file-sharing xmlns='{NS_SFS}' disposition='inline'>\
+                 <file xmlns='{NS_FILE_METADATA}'>\
+                 <hash xmlns='{NS_HASHES}' algo='sha-256'>{plain_hash}</hash>\
+                 <media-type>application/octet-stream</media-type><name>file.bin</name><size>6</size></file>\
+                 <sources xmlns='{NS_SFS}'><encrypted xmlns='{NS_ESFS}' cipher='{CIPHER_AES256_CBC}'>\
+                 <key>{}</key><iv>{}</iv>{hash}\
+                 <sources xmlns='{NS_SFS}'><url-data xmlns='{NS_URL_DATA}' target='https://upload.example.org/f/cbc'/></sources>\
+                 </encrypted></sources></file-sharing>",
+                B64.encode(key),
+                B64.encode(iv),
+            )
+        };
+        let plain_hash = sha256_b64(b"secret");
+        let good_hash = sha256_b64(&ciphertext);
+        let parsed = parse_content(&build(&plain_hash, &good_hash));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].record.encrypted_sha256_b64.as_deref(),
+            Some(good_hash.as_str())
+        );
+        // QXmpp/Kaidan omits the ciphertext hash; the plaintext hash is still
+        // required and verifies the decrypted bytes.
+        let parsed = parse_content(&build(&plain_hash, ""));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert!(parsed.attachments[0].record.encrypted_sha256_b64.is_none());
+        assert_eq!(
+            parsed.attachments[0].record.sha256_b64.as_deref(),
+            Some(plain_hash.as_str())
+        );
+        // A malformed ciphertext hash is ignored; the plaintext hash remains.
+        let parsed = parse_content(&build(&plain_hash, "not-a-hash"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert!(parsed.attachments[0].record.encrypted_sha256_b64.is_none());
+        // Missing plaintext hash: attachment must be dropped.
+        assert!(parse_content(&build("", &good_hash)).attachments.is_empty());
     }
 }

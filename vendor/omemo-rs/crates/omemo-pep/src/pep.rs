@@ -6,7 +6,6 @@
 //! per device, item id = device id). This module gives the thin
 //! `publish_*` / `fetch_*` helpers that wrap the iq + pubsub plumbing.
 
-use futures_util::StreamExt;
 use jid::{BareJid, Jid};
 use std::str::FromStr;
 use thiserror::Error;
@@ -14,7 +13,7 @@ use xmpp_parsers::data_forms::{DataForm, DataFormType, Field};
 use xmpp_parsers::minidom::Element;
 use xmpp_parsers::pubsub::pubsub::{Item, Items, PubSub, Publish, PublishOptions};
 use xmpp_parsers::pubsub::{ItemId, NodeName};
-use xmpp_parsers::stanza_error::StanzaError;
+use xmpp_parsers::stanza_error::{DefinedCondition, StanzaError};
 
 use omemo_stanza::axolotl_stanza::{
     Bundle as OldBundle, DeviceList as OldDeviceList, NS as OMEMO_OLD_NS,
@@ -86,6 +85,23 @@ pub enum PepError {
     StreamEnded,
 }
 
+impl PepError {
+    /// True when a PEP device-list node or its payload does not exist.
+    ///
+    /// XEP-0060 servers answer a query for an unpublished node with
+    /// `item-not-found`, which means the same as an empty list here.
+    pub fn is_missing_device_list(&self) -> bool {
+        match self {
+            PepError::NoDeviceList | PepError::NoPayload => true,
+            PepError::ServerError(stanza) => matches!(
+                &stanza.defined_condition,
+                DefinedCondition::ItemNotFound
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// Render a `DeviceList` as the `<devices xmlns='urn:xmpp:omemo:2'>`
 /// element XEP-0384 §5.3.1 expects inside a `<pubsub>` `<item>`.
 ///
@@ -140,8 +156,8 @@ async fn await_iq_response(
         tokio::select! {
             biased;
             response = &mut token => return response.map_err(PepError::Iq),
-            event = client.next() => match event {
-                Some(_) => continue,
+            event = client.next_buffering() => match event {
+                Some(()) => continue,
                 None => return Err(PepError::StreamEnded),
             },
         }

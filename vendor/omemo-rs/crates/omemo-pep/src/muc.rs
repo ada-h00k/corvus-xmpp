@@ -264,9 +264,7 @@ impl MucRoom {
             }
             let list = match crate::pep::fetch_device_list(client, Some(jid.clone())).await {
                 Ok(l) => l,
-                Err(crate::pep::PepError::ServerError(_))
-                | Err(crate::pep::PepError::NoPayload)
-                | Err(crate::pep::PepError::NoDeviceList) => continue,
+                Err(error) if error.is_missing_device_list() => continue,
                 Err(other) => {
                     return Err(MucError::Pep {
                         jid: jid.as_str().to_owned(),
@@ -313,9 +311,7 @@ impl MucRoom {
             }
             let list = match crate::pep::fetch_old_device_list(client, Some(jid.clone())).await {
                 Ok(l) => l,
-                Err(crate::pep::PepError::ServerError(_))
-                | Err(crate::pep::PepError::NoPayload)
-                | Err(crate::pep::PepError::NoDeviceList) => continue,
+                Err(error) if error.is_missing_device_list() => continue,
                 Err(other) => {
                     return Err(MucError::Pep {
                         jid: jid.as_str().to_owned(),

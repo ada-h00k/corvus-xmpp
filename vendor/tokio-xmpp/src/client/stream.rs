@@ -32,6 +32,18 @@ impl Stream for Client {
     ///
     /// ...for your client
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
+        if let Some(event) = self.deferred_events.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        self.poll_next_raw(cx)
+    }
+}
+
+impl Client {
+    pub(crate) fn poll_next_raw(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context,
+    ) -> Poll<Option<Event>> {
         loop {
             return Poll::Ready(match ready!(Pin::new(&mut self.stream).poll_next(cx)) {
                 None => None,

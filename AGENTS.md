@@ -49,8 +49,15 @@ and `corvus-irc` (IRC). Read [README.md](README.md) first.
 - Account ids are lower-case bare JIDs (`alice@example.org`).
 - Conversation keys: direct chats are `xmpp:<lower-case bare JID>`, rooms are
   `g:<lower-case room JID>` with the room JID as group id.
-- Envelopes use `source`, `sourceUuid`, `sourceName`, `timestamp` (milliseconds)
-  and `dataMessage` with `timestamp`, `message` and `groupInfo`.
+- Envelopes use `source`, `sourceUuid`, `sourceName`, `timestamp` (milliseconds),
+  `encrypted` (true for OMEMO, false for plaintext) and `dataMessage` with
+  `timestamp`, `message` and `groupInfo`. Unknown fields remain ignored by
+  Corvus.
+- Unknown direct senders are pending requests (`isHidden: true` in
+  `listContacts`), never silently accepted contacts. OMEMO 2 SCE envelopes must
+  name the same sender as the XMPP stanza.
+- `listIdentities` exposes stored device fingerprints (`number`, `uuid`,
+  `fingerprint`, `trustLevel`, `addedTimestamp`). `safetyNumber` is empty.
 - `send` without `allowPlaintext: true` tries OMEMO first and fails with
   `plaintext confirmation required: <reason>` when no usable OMEMO device
   exists. With `allowPlaintext: true` it falls back to plaintext only when

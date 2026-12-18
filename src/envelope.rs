@@ -42,6 +42,8 @@ pub struct Incoming {
     pub body: String,
     pub attachments: Vec<IncomingAttachment>,
     pub ts_ms: i64,
+    /// True when the message was decrypted from OMEMO; false for plaintext.
+    pub encrypted: bool,
 }
 
 impl Incoming {
@@ -84,6 +86,7 @@ impl Incoming {
             "source": self.sender_key,
             "sourceName": self.sender_nick,
             "timestamp": self.ts_ms,
+            "encrypted": self.encrypted,
             "dataMessage": data,
         }))
     }
@@ -133,6 +136,7 @@ mod tests {
             body: "hello".into(),
             attachments: Vec::new(),
             ts_ms: 1_700_000_000_000,
+            encrypted: true,
         }
     }
 
@@ -144,6 +148,7 @@ mod tests {
         assert_eq!(envelope["sourceName"], json!("bob@example.org"));
         assert_eq!(envelope["timestamp"], json!(1_700_000_000_000i64));
         assert_eq!(envelope["dataMessage"]["message"], json!("hello"));
+        assert_eq!(envelope["encrypted"], json!(true));
         assert!(envelope["dataMessage"].get("groupInfo").is_none());
     }
 
@@ -163,6 +168,14 @@ mod tests {
             envelope["dataMessage"]["groupInfo"]["groupName"],
             json!("chat@conference.example.org")
         );
+    }
+
+    #[test]
+    fn a_plaintext_message_is_marked_unencrypted() {
+        let mut message = incoming();
+        message.encrypted = false;
+        let envelope = message.to_envelope().expect("a message");
+        assert_eq!(envelope["encrypted"], json!(false));
     }
 
     #[test]

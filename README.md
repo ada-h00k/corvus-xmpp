@@ -63,6 +63,16 @@ SFS payloads are stored with `0600` metadata under the account directory
 (`attachments/`); the decrypted bytes are cached there as well. Corvus fetches
 them through `getAttachment` / `downloadAttachment`.
 
+Attachment URLs must use `https://` and must not point to local or private
+addresses (loopback, RFC 1918, link-local, multicast, IPv6 unique-local and
+similar ranges). The same checks apply to upload slots, redirects and OOB
+URLs, and DNS answers are filtered before connecting. Proxies and automatic
+redirects are disabled in the HTTP client. Inbound AES-256-CBC attachments
+need a valid plaintext SHA-256 hash, else they are rejected. A ciphertext
+SHA-256 hash is optional and checked when present. Stored attachment metadata
+is bounded (1000 entries, 32 attachments per message; the oldest entries are
+removed first).
+
 ## Build
 
 ```sh
@@ -93,8 +103,11 @@ associated-data order used by QXmpp/libomemo-c and python-twomemo.
 
 Accounts live under `$CORVUS_XMPP_DATA_DIR`, else
 `$XDG_DATA_HOME/corvus-xmpp/accounts/<hash>/`, with `0600` permissions for the
-config and `0700` for the directories. The OMEMO store is `omemo.sqlite` in
-the same directory.
+config and `0700` for the directories on Unix. If none of `CORVUS_XMPP_DATA_DIR`,
+`XDG_DATA_HOME` or `HOME` is set, the backend refuses to run instead of using
+a shared temporary directory. On non-Unix systems the owner-only ACLs are not
+set by std; use a protected user profile directory. The OMEMO store is
+`omemo.sqlite` in the same directory.
 
 `corvus-xmpp logout -a <account>` removes the local account data. It does not
 tell the server to close the session.
@@ -107,6 +120,9 @@ tell the server to close the session.
 - `-a <account> jsonRpc`: JSON-RPC on stdin/stdout, one JSON object per line,
   logs on stderr
 - notifications: `receive` (envelopes), `roomsChanged` and `contactsChanged`
+- envelopes carry `source`, `sourceUuid`, `sourceName`, `timestamp`,
+  `encrypted` (true when decrypted from OMEMO, false for plaintext) and
+  `dataMessage`; unknown envelope fields are ignored by Corvus
 - methods: `send` (optional `message` and `attachments` list of file paths,
   optional `allowPlaintext`), `listGroups`, `listContacts`, `acceptContact` /
   `declineContact` (pending requests are listed by `listContacts` with
@@ -118,6 +134,14 @@ tell the server to close the session.
   `deleteAttachment` (`id`)
 - envelopes from attachments carry `dataMessage.attachments` entries with
   `id`, `contentType`, `filename`, `size` and optional `width` / `height`
+- incoming messages from unknown senders do not become visible contacts; they
+  are listed as pending message requests (`isHidden: true`) until
+  `acceptContact` or `declineContact`
+- `listIdentities` returns stored OMEMO device fingerprints (`number` is the
+  lower-case bare JID, `uuid` is `xmpp:<jid>`, `fingerprint` is the hex
+  identity key, `trustLevel` is `TRUSTED_UNVERIFIED` or `UNTRUSTED`,
+  `addedTimestamp` is in milliseconds). `safetyNumber` is empty because XMPP
+  has no Signal safety-number format
 - unsupported methods return an error
 
 Conversation keys follow the Corvus convention: direct chats are

@@ -299,7 +299,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "corvus-xmpp"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -319,6 +319,7 @@ dependencies = [
  "sha2",
  "tokio",
  "ureq",
+ "url",
  "xmpp-parsers",
 ]
 

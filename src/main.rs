@@ -186,7 +186,9 @@ fn login(args: &[String]) -> Result<(), String> {
     let password = non_empty_env("CORVUS_XMPP_PASSWORD")
         .ok_or("set CORVUS_XMPP_PASSWORD before logging in")?;
 
-    let existed = accounts::account_dir(&account).join("config.json").exists();
+    let existed = accounts::account_dir(&account)?
+        .join("config.json")
+        .exists();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -64,7 +64,8 @@ pub use store::{
     bootstrap_and_save_active, bundle_from_store, encrypt_to_peer, encrypt_to_peers,
     encrypt_to_peers_content,
     install_identity, install_identity_random, publish_my_bundle, receive_first_message,
-    receive_followup, replenish_opks, x3dh_state_from_store, IdentitySeed, InboundEnvelope,
+    receive_followup, receive_repeated_kex_followup, replenish_opks, x3dh_state_from_store,
+    IdentitySeed, InboundEnvelope,
     PeerSpec, StoreFlowError, TrustPolicy,
 };
 pub use store_old::{

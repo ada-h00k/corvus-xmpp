@@ -913,6 +913,38 @@ impl Store {
         Ok(())
     }
 
+    /// Enumerate every known device with its recorded identity key and trust
+    /// state, ordered by bare JID and device id. Used to expose stored
+    /// fingerprints to the client for verification.
+    pub fn all_trusted_devices(&self) -> Result<Vec<TrustedDevice>, SessionStoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT bare_jid, device_id, ik_pub, trust_state, first_seen_at
+               FROM trusted_devices
+              ORDER BY bare_jid, device_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u32,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (bare_jid, device_id, ik_blob, state, first_seen_at) = row?;
+            out.push(TrustedDevice {
+                bare_jid,
+                device_id,
+                ik_pub: array_32(&ik_blob)?,
+                state: TrustState::from_i64(state)?,
+                first_seen_at,
+            });
+        }
+        Ok(out)
+    }
+
     /// Enumerate every device currently in `Pending` trust
     /// state. Used by the daemon's `pending_trusts` query so
     /// an operator can review + accept/reject queued first-

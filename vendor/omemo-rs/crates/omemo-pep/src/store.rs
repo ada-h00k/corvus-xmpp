@@ -32,7 +32,7 @@ use omemo_stanza::{
     sce::SceEnvelope, Bundle, Encrypted, PreKey as StanzaPreKey,
     SignedPreKey as StanzaSignedPreKey, StanzaError,
 };
-use omemo_twomemo::{parse_key_exchange, TwomemoSession};
+use omemo_twomemo::{open_payload, parse_key_exchange, TwomemoSession};
 use omemo_x3dh::{IdentityKeyPair, PreKeyPair, SignedPreKeyPair, X3dhState};
 use rand_core::{OsRng, RngCore};
 use thiserror::Error;
@@ -786,6 +786,62 @@ pub fn receive_followup(
         })?;
     let mut session = TwomemoSession::from_snapshot(snapshot, priv_provider);
     let envelope_bytes = decrypt_message(encrypted, our_jid, our_device_id, &mut session)?;
+    let envelope = parse_envelope_inbound(&envelope_bytes, expected_envelope_to)?;
+    store.save_session(sender_jid, sender_device_id, &session)?;
+    store.clear_pending_kex(omemo_session::Backend::Twomemo, sender_jid, sender_device_id)?;
+    Ok(envelope)
+}
+
+/// Decrypt a repeated KEX message for a session that already exists.
+///
+/// A sender may repeat its KEX until it receives an answer, so a second
+/// message can arrive while an earlier KEX was already processed. The
+/// one-time prekey is consumed, but the existing ratchet session can still
+/// authenticate and decrypt the carried message. The peer identity key is
+/// compared with the stored device before the session is advanced, and an
+/// untrusted device is refused.
+#[allow(clippy::too_many_arguments)]
+pub fn receive_repeated_kex_followup(
+    store: &mut Store,
+    encrypted: &Encrypted,
+    our_jid: &str,
+    our_device_id: u32,
+    expected_envelope_to: &str,
+    sender_jid: &str,
+    sender_device_id: u32,
+    priv_provider: Box<dyn DhPrivProvider>,
+) -> Result<InboundEnvelope, StoreFlowError> {
+    let key = locate_our_key(encrypted, our_jid, our_device_id)?;
+    if !key.kex {
+        return Err(StoreFlowError::KexExpected);
+    }
+    refuse_if_untrusted(store, sender_jid, sender_device_id)?;
+    let (_pk_id, _spk_id, peer_ik_ed, _peer_ek, auth_bytes) = parse_key_exchange(&key.data)?;
+    if let Some(device) = store.trusted_device(sender_jid, sender_device_id)? {
+        if device.ik_pub != peer_ik_ed {
+            return Err(StoreFlowError::IkMismatch {
+                jid: sender_jid.to_owned(),
+                device_id: sender_device_id,
+                stored_hex: hex32(&device.ik_pub),
+                got_hex: hex32(&peer_ik_ed),
+            });
+        }
+    }
+    let snapshot = store
+        .load_session_snapshot(sender_jid, sender_device_id)?
+        .ok_or_else(|| StoreFlowError::SessionMissing {
+            jid: sender_jid.to_owned(),
+            device_id: sender_device_id,
+        })?;
+    let mut session = TwomemoSession::from_snapshot(snapshot, priv_provider);
+    let key_blob = session
+        .decrypt_message(&auth_bytes)
+        .map_err(|e| StoreFlowError::Message(MessageError::TwomemoDecrypt(e)))?;
+    let payload = encrypted
+        .payload
+        .as_ref()
+        .ok_or(StoreFlowError::Message(MessageError::PayloadMissing))?;
+    let envelope_bytes = open_payload(payload, &key_blob).map_err(MessageError::Sce)?;
     let envelope = parse_envelope_inbound(&envelope_bytes, expected_envelope_to)?;
     store.save_session(sender_jid, sender_device_id, &session)?;
     store.clear_pending_kex(omemo_session::Backend::Twomemo, sender_jid, sender_device_id)?;

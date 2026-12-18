@@ -4,7 +4,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+use std::collections::VecDeque;
 use std::io;
+use std::pin::Pin;
 
 use xmpp_parsers::{jid::Jid, stream_features::StreamFeatures};
 
@@ -44,6 +46,7 @@ pub struct Client {
     bound_jid: Option<Jid>,
     features: Option<StreamFeatures>,
     iq_response_tracker: iq::IqResponseTracker,
+    deferred_events: VecDeque<crate::Event>,
 }
 
 impl Client {
@@ -111,6 +114,26 @@ impl Client {
         token.set_stanza_token(stanza_token);
         token
     }
+
+    /// Poll the underlying stream once, do not consume non-IQ events: queue
+    /// them for the next normal `Stream::poll_next` call and return `Some(())`.
+    /// This lets callers wait for an IQ response without losing messages,
+    /// presence or IQ stanzas that arrive in between.
+    pub async fn next_buffering(&mut self) -> Option<()> {
+        std::future::poll_fn(|cx| {
+            let polled = Pin::new(&mut *self).poll_next_raw(cx);
+            match polled {
+                std::task::Poll::Ready(Some(event)) => {
+                    self.deferred_events.push_back(event);
+                    std::task::Poll::Ready(Some(()))
+                }
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+
 
     /// Get the stream features (`<stream:features/>`) of the underlying
     /// stream.
@@ -224,6 +247,7 @@ impl Client {
             bound_jid: None,
             features: None,
             iq_response_tracker: iq::IqResponseTracker::new(),
+            deferred_events: VecDeque::new(),
         }
     }
 }
