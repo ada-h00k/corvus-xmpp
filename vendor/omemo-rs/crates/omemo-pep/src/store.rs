@@ -113,12 +113,15 @@ impl TrustPolicy {
 }
 
 /// Parsed inbound SCE envelope after decryption + `<to>` verification.
-/// `body` is the unescaped text content of `<body xmlns='jabber:client'>`;
-/// `from_jid` and `timestamp` are XEP-0420 fields, exposed for callers
+/// `body` is the unescaped text content of `<body xmlns='jabber:client'>`
+/// (empty when the content has no body element); `content` is the raw XML
+/// inside `<content>`, so callers can read file sharing and OOB elements as
+/// well; `from_jid` and `timestamp` are XEP-0420 fields, exposed for callers
 /// that want to surface "Received from X at T" hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundEnvelope {
     pub body: String,
+    pub content: String,
     pub from_jid: String,
     pub timestamp: String,
 }
@@ -404,14 +407,40 @@ fn build_envelope(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    build_envelope_content(build_body_xml(body_text), our_jid, peer_jid, rpad, now_secs)
+}
+
+/// Build the SCE envelope around already serialised content XML. Used for
+/// messages that carry more than a `<body>` (stateless file sharing, OOB).
+fn build_envelope_content(
+    content: String,
+    our_jid: &str,
+    peer_jid: &str,
+    rpad: Vec<u8>,
+    now_secs: i64,
+) -> Result<String, StoreFlowError> {
     let env = SceEnvelope {
-        content: build_body_xml(body_text),
+        content,
         rpad,
         timestamp: format_iso8601_utc(now_secs),
         to: peer_jid.to_owned(),
         from: our_jid.to_owned(),
     };
     Ok(env.encode()?)
+}
+
+fn fresh_envelope_content(
+    content: String,
+    our_jid: &str,
+    peer_jid: &str,
+) -> Result<String, StoreFlowError> {
+    let mut rpad = vec![0u8; 16];
+    OsRng.fill_bytes(&mut rpad);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    build_envelope_content(content, our_jid, peer_jid, rpad, now_secs)
 }
 
 fn build_body_xml(text: &str) -> String {
@@ -467,9 +496,10 @@ fn parse_envelope_inbound(
             got: env.to,
         });
     }
-    let body = env.body_text()?.ok_or(StoreFlowError::BodyMissing)?;
+    let body = env.body_text()?.unwrap_or_default();
     Ok(InboundEnvelope {
         body,
+        content: env.content,
         from_jid: env.from,
         timestamp: env.timestamp,
     })
@@ -552,7 +582,36 @@ pub fn encrypt_to_peers(
         .ok_or(StoreFlowError::IdentityMissing)?
         .bare_jid;
     let envelope_xml = build_envelope(body_text, &our_jid, envelope_to)?;
+    encrypt_to_peers_envelope(store, own_device_id, &envelope_xml, peers)
+}
 
+/// Encrypt pre-built SCE content XML for every peer device in `peers`.
+/// `content_xml` is the XML placed inside the envelope's `<content>`
+/// element, for example `<body xmlns='jabber:client'>...` plus a
+/// `<file-sharing xmlns='urn:xmpp:sfs:0'>` element.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_to_peers_content(
+    store: &mut Store,
+    own_device_id: u32,
+    envelope_to: &str,
+    content_xml: &str,
+    peers: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)>,
+) -> Result<Encrypted, StoreFlowError> {
+    let our_jid = store
+        .get_identity()?
+        .ok_or(StoreFlowError::IdentityMissing)?
+        .bare_jid;
+    let envelope_xml = fresh_envelope_content(content_xml.to_owned(), &our_jid, envelope_to)?;
+    encrypt_to_peers_envelope(store, own_device_id, &envelope_xml, peers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_to_peers_envelope(
+    store: &mut Store,
+    own_device_id: u32,
+    envelope_xml: &str,
+    peers: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)>,
+) -> Result<Encrypted, StoreFlowError> {
     for (peer, _) in &peers {
         refuse_if_untrusted(store, peer.jid, peer.device_id)?;
     }

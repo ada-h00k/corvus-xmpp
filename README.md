@@ -8,7 +8,7 @@ the same JSON-RPC line protocol it uses for `corvus-cli` (Signal),
 One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 `jsonRpc` process per account.
 
-## What works in 1.0
+## What works in 1.1
 
 | Area | State |
 | --- | --- |
@@ -18,9 +18,10 @@ One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 | Contact requests (`presence type="subscribe"`), accept and decline | yes |
 | OMEMO 2 (`urn:xmpp:omemo:2`) for direct chats and rooms | yes, via `omemo-rs` |
 | OMEMO 0.3 (`eu.siacs.conversations.axolotl`) | publish, receive in direct chats and rooms, direct send fallback |
+| Attachments (XEP-0363 HTTP Upload, XEP-0447/0448 file sharing, XEP-0454 `aesgcm://`) | yes, encrypted with OMEMO, direct OMEMO 0.3 and confirmed plaintext |
 | Plaintext send only with explicit permission | yes |
 | Reconnect with backoff and re-join of rooms | yes |
-| Attachments, reactions, edits, receipts, typing, polls, avatars | no |
+| Reactions, edits, receipts, typing, polls, avatars | no |
 | History from before the backend was started | no |
 
 A feature Corvus asks for that is not in the list above is answered with an
@@ -43,6 +44,20 @@ Corvus retry the same send with `allowPlaintext: true`. With
 `allowPlaintext: true` the backend still sends encrypted if OMEMO is possible.
 A per-account setting in Corvus ("Never send unencrypted") suppresses the
 confirmation question and refuses unencrypted sends completely.
+
+Attachments follow the same rule. With OMEMO 2 the file is encrypted with
+AES-256-GCM and a fresh key/IV before upload; the file-sharing element
+(XEP-0447/0448) travels inside the encrypted message. The `aesgcm://` URL
+(XEP-0454) is used inside OMEMO 2 content and as the body in OMEMO 0.3 direct
+chats. Without usable OMEMO devices an attachment is uploaded unencrypted only
+when `allowPlaintext: true` is given; otherwise the backend refuses it with
+`plaintext confirmation required: <reason>`.
+
+Attachments over 50 MiB or over the upload limit of the server are refused.
+Inbound attachments from SFS/ESFS, `aesgcm://` bodies or OOB URLs and plain
+SFS payloads are stored with `0600` metadata under the account directory
+(`attachments/`); the decrypted bytes are cached there as well. Corvus fetches
+them through `getAttachment` / `downloadAttachment`.
 
 ## Build
 
@@ -88,10 +103,15 @@ tell the server to close the session.
 - `-a <account> jsonRpc`: JSON-RPC on stdin/stdout, one JSON object per line,
   logs on stderr
 - notifications: `receive` (envelopes), `roomsChanged` and `contactsChanged`
-- methods: `send` (optional `allowPlaintext`), `listGroups`, `listContacts`,
-  `acceptContact` / `declineContact` (pending requests are listed by
-  `listContacts` with `isHidden: true`), `joinRoom` / `createRoom` (optional
-  `nick`), `leaveRoom`, `getProfile`, `getAvatar`, `listIdentities`
+- methods: `send` (optional `message` and `attachments` list of file paths,
+  optional `allowPlaintext`), `listGroups`, `listContacts`, `acceptContact` /
+  `declineContact` (pending requests are listed by `listContacts` with
+  `isHidden: true`), `joinRoom` / `createRoom` (optional `nick`), `leaveRoom`,
+  `getProfile`, `getAvatar`, `listIdentities`, `getAttachment` /
+  `downloadAttachment` (`id`, returns `{"data": "<base64>"}`),
+  `deleteAttachment` (`id`)
+- envelopes from attachments carry `dataMessage.attachments` entries with
+  `id`, `contentType`, `filename`, `size` and optional `width` / `height`
 - unsupported methods return an error
 
 Conversation keys follow the Corvus convention: direct chats are

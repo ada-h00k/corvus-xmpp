@@ -26,7 +26,10 @@ pub use omemo_stanza::axolotl_stanza::{
 pub use omemo_stanza::{
     Bundle, Device, DeviceList, Encrypted, Key, KeysGroup, PreKey, SignedPreKey,
 };
-pub use tokio_xmpp::{connect::DnsConfig, xmlstream::Timeouts, Client, Event, Stanza};
+pub use tokio_xmpp::{
+    connect::DnsConfig, xmlstream::Timeouts, Client, Event, IqFailure, IqRequest, IqResponse,
+    IqResponseToken, Stanza,
+};
 
 mod dispatch;
 mod message;
@@ -59,6 +62,7 @@ pub use pep::{
 };
 pub use store::{
     bootstrap_and_save_active, bundle_from_store, encrypt_to_peer, encrypt_to_peers,
+    encrypt_to_peers_content,
     install_identity, install_identity_random, publish_my_bundle, receive_first_message,
     receive_followup, replenish_opks, x3dh_state_from_store, IdentitySeed, InboundEnvelope,
     PeerSpec, StoreFlowError, TrustPolicy,

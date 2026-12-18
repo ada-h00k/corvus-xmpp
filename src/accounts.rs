@@ -53,6 +53,21 @@ pub fn omemo_store_path(account: &str) -> PathBuf {
     account_dir(account).join("omemo.sqlite")
 }
 
+/// Directory with attachment metadata and downloaded copies of one account.
+pub fn attachments_dir(account: &str) -> PathBuf {
+    account_dir(account).join("attachments")
+}
+
+/// Metadata JSON of one attachment (`attachments/<id>.json`).
+pub fn attachment_meta_path(account: &str, id: &str) -> PathBuf {
+    attachments_dir(account).join(format!("{id}.json"))
+}
+
+/// Decrypted attachment copy (`attachments/<id>.bin`).
+pub fn attachment_cache_path(account: &str, id: &str) -> PathBuf {
+    attachments_dir(account).join(format!("{id}.bin"))
+}
+
 #[cfg(unix)]
 pub fn create_account_dir(account: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -69,8 +84,34 @@ pub fn create_account_dir(account: &str) -> std::io::Result<()> {
     fs::create_dir_all(account_dir(account))
 }
 
-/// Atomic write, owner-only on Unix. The config holds the password, so the
-/// file must not be readable by other local users even briefly.
+#[cfg(unix)]
+pub fn create_attachments_dir(account: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    create_account_dir(account)?;
+    let dir = attachments_dir(account);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+pub fn create_attachments_dir(account: &str) -> std::io::Result<PathBuf> {
+    create_account_dir(account)?;
+    let dir = attachments_dir(account);
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Atomic write, owner-only on Unix. The config holds the password and
+/// attachment metadata holds decryption keys, so the file must not be
+/// readable by other local users even briefly.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, bytes)
+}
+
 #[cfg(unix)]
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;

@@ -7,30 +7,32 @@
 //! refused with the `plaintext confirmation required: ...` error unless the
 //! caller retries with `allowPlaintext: true`.
 
-use crate::{accounts, envelope, protocol};
+use crate::{accounts, attachments, envelope, protocol};
+use base64::Engine;
 use futures_util::StreamExt;
 use jid::{BareJid, Jid};
 use omemo_doubleratchet::dh_ratchet::DhPrivProvider;
 use omemo_pep::{
     bootstrap_and_save_active, bootstrap_and_save_active_oldmemo, caps_for_self, encrypt_to_peers,
-    encrypt_to_peers_oldmemo, fetch_bundle, fetch_device_list, fetch_old_bundle,
-    fetch_old_device_list, inbound_kind, inbound_kind_oldmemo, install_identity_random,
-    old_bundle_from_store, parse_encrypted_message, publish_device_list, publish_my_bundle,
-    publish_old_bundle, publish_old_device_list, receive_first_message,
+    encrypt_to_peers_content, encrypt_to_peers_oldmemo, fetch_bundle, fetch_device_list,
+    fetch_old_bundle, fetch_old_device_list, inbound_kind, inbound_kind_oldmemo,
+    install_identity_random, old_bundle_from_store, parse_encrypted_message, publish_device_list,
+    publish_my_bundle, publish_old_bundle, publish_old_device_list, receive_first_message,
     receive_first_message_oldmemo, receive_followup, receive_followup_oldmemo, replenish_opks,
     send_encrypted, send_encrypted_old, send_encrypted_with_caps, x3dh_state_from_store, Backend,
     Client, Device, DeviceList, Encrypted, EncryptedAny, Event as XmppEvent, InboundKind,
-    InboundOldKind, KexCarrier, KexCarrierOld, MucEvent, MucRoom, OldDeviceList, OldEncrypted,
-    PeerSpec, PeerSpecOld, PepError, Stanza, Store, TrustPolicy, TrustState,
+    InboundOldKind, IqRequest, IqResponse, KexCarrier, KexCarrierOld, MucEvent, MucRoom,
+    OldDeviceList, OldEncrypted, PeerSpec, PeerSpecOld, PepError, Stanza, Store, TrustPolicy,
+    TrustState,
 };
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use xmpp_parsers::message::{Lang, Message as XmppMessage, MessageType};
-#[cfg(test)]
 use xmpp_parsers::minidom::Element;
 use xmpp_parsers::presence::{Presence, Type as PresenceType};
 
@@ -49,9 +51,17 @@ enum Wake {
     OpkCheck,
 }
 
+/// Cached HTTP File Upload component of the server.
+#[derive(Clone, Debug)]
+struct UploadService {
+    jid: Jid,
+    max_file_size: Option<u64>,
+}
+
 /// One account's state that survives reconnects. The stream itself lives only
 /// inside one connection attempt.
 struct Session {
+    account: String,
     own_jid: BareJid,
     own_jid_str: String,
     own_device_id: u32,
@@ -59,6 +69,7 @@ struct Session {
     rooms: HashMap<BareJid, MucRoom>,
     contacts: HashMap<String, String>,
     pending_requests: HashMap<String, String>,
+    upload_service: Option<UploadService>,
     out: mpsc::UnboundedSender<Value>,
 }
 
@@ -75,6 +86,34 @@ impl Session {
 
     fn notify_rooms_changed(&self) {
         self.notify("roomsChanged", json!({}));
+    }
+
+    /// Parses decrypted content (body, file sharing, OOB), stores attachment
+    /// metadata and sends the envelope when there is something to show.
+    fn notify_content(
+        &self,
+        group: Option<envelope::Group>,
+        sender_nick: String,
+        sender_key: String,
+        content_xml: &str,
+        ts_ms: i64,
+    ) {
+        let (body, incoming_attachments, dropped) =
+            attachments::parse_and_store(&self.account, content_xml);
+        if dropped {
+            return;
+        }
+        if body.trim().is_empty() && incoming_attachments.is_empty() {
+            return;
+        }
+        self.notify_receive(envelope::Incoming {
+            group,
+            sender_nick,
+            sender_key,
+            body,
+            attachments: incoming_attachments,
+            ts_ms,
+        });
     }
 
     async fn after_connected(&mut self, client: &mut Client) -> Result<(), String> {
@@ -299,6 +338,7 @@ pub async fn serve(account: &str) -> Result<(), String> {
     });
 
     let mut session = Session {
+        account: account.to_owned(),
         own_jid: own_jid.clone(),
         own_jid_str: own_jid.to_string().to_lowercase(),
         own_device_id,
@@ -306,6 +346,7 @@ pub async fn serve(account: &str) -> Result<(), String> {
         rooms: HashMap::new(),
         contacts: HashMap::new(),
         pending_requests: HashMap::new(),
+        upload_service: None,
         out: out_tx.clone(),
     };
 
@@ -494,13 +535,254 @@ fn normalize_nick(raw: Option<&str>, own_jid: &BareJid) -> Result<String, String
     Ok(nick)
 }
 
-async fn send_plaintext_direct(
+async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option<Element>, String> {
+    let token = client.send_iq(Some(to), IqRequest::Get(payload)).await;
+    let mut token = Box::pin(token);
+    loop {
+        tokio::select! {
+            biased;
+            response = &mut token => match response {
+                Ok(IqResponse::Result(payload)) => return Ok(payload),
+                Ok(IqResponse::Error(error)) => {
+                    return Err(format!("the server refused the request: {error:?}"));
+                }
+                Err(error) => return Err(format!("cannot receive the answer: {error}")),
+            },
+            event = client.next() => match event {
+                Some(_) => continue,
+                None => return Err("the stream ended while waiting for an answer".into()),
+            },
+        }
+    }
+}
+
+fn disco_query(ns: &str) -> Result<Element, String> {
+    Element::from_str(&format!("<query xmlns='{ns}'/>"))
+        .map_err(|e| format!("cannot build the disco query: {e}"))
+}
+
+/// Finds the HTTP File Upload component (XEP-0363) of the server. The server
+/// domain itself or one of its disco#items components can be the upload
+/// service; the result is cached for the connection.
+async fn upload_service(
+    client: &mut Client,
+    session: &mut Session,
+) -> Result<UploadService, String> {
+    if let Some(service) = &session.upload_service {
+        return Ok(service.clone());
+    }
+    let domain = session.own_jid.domain().to_string();
+    let domain_jid: Jid = domain
+        .parse()
+        .map_err(|e| format!("not a valid server domain {domain:?}: {e}"))?;
+    let mut found: Option<UploadService> = None;
+    let mut last_error = None;
+    let info_query = disco_query(attachments::NS_DISCO_INFO)?;
+    match iq_get(client, domain_jid.clone(), info_query).await {
+        Ok(Some(payload)) => {
+            if let Ok(info) = attachments::parse_disco_info(&String::from(&payload)) {
+                if info.upload {
+                    found = Some(UploadService {
+                        jid: domain_jid.clone(),
+                        max_file_size: info.max_file_size,
+                    });
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => last_error = Some(error),
+    }
+    if found.is_none() {
+        let items_query = disco_query(attachments::NS_DISCO_ITEMS)?;
+        match iq_get(client, domain_jid, items_query).await {
+            Ok(Some(payload)) => {
+                if let Ok(items) = attachments::parse_disco_items(&String::from(&payload)) {
+                    for item in items.into_iter().take(32) {
+                        if found.is_some() {
+                            break;
+                        }
+                        let Ok(jid) = item.parse::<Jid>() else {
+                            continue;
+                        };
+                        let query = disco_query(attachments::NS_DISCO_INFO)?;
+                        match iq_get(client, jid.clone(), query).await {
+                            Ok(Some(payload)) => {
+                                if let Ok(info) =
+                                    attachments::parse_disco_info(&String::from(&payload))
+                                {
+                                    if info.upload {
+                                        found = Some(UploadService {
+                                            jid: jid.clone(),
+                                            max_file_size: info.max_file_size,
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("corvus-xmpp: cannot query the upload candidate {item}: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if last_error.is_none() {
+                    last_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(service) = found {
+        session.upload_service = Some(service.clone());
+        return Ok(service);
+    }
+    Err(last_error
+        .unwrap_or_else(|| "the XMPP server offers no HTTP file upload (XEP-0363)".into()))
+}
+
+async fn request_upload_slot(
+    client: &mut Client,
+    session: &mut Session,
+    filename: &str,
+    size: u64,
+    content_type: &str,
+) -> Result<attachments::UploadSlot, String> {
+    let service = upload_service(client, session).await?;
+    if let Some(max) = service.max_file_size {
+        if size > max {
+            return Err(format!(
+                "the attachment is too large for the server (limit {:.1} MiB)",
+                max as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
+    let request = attachments::slot_request_xml(filename, size, content_type);
+    let request =
+        Element::from_str(&request).map_err(|e| format!("cannot build the upload request: {e}"))?;
+    let answer = iq_get(client, service.jid, request).await?;
+    let payload = answer.ok_or("the upload server returned an empty answer")?;
+    attachments::parse_slot_xml(&String::from(&payload))
+}
+
+/// Reads, optionally encrypts and uploads one file. Encrypted uploads use
+/// AES-256-GCM with a fresh key and IV; the tag is appended (XEP-0454).
+async fn upload_attachment(
+    client: &mut Client,
+    session: &mut Session,
+    path: &str,
+    encrypted: bool,
+) -> Result<attachments::PreparedAttachment, String> {
+    let (filename, content_type) = attachments::local_file_info(path)?;
+    let plain = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("cannot read the attachment {path}: {e}"))?;
+    if plain.len() > attachments::MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "the attachment is too large (limit {} MiB)",
+            attachments::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    let (width, height) = if content_type.starts_with("image/") {
+        attachments::image_dimensions(&plain, &content_type).unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let (key, iv, upload_bytes, ciphertext_hash) = if encrypted {
+        let mut key = [0u8; 32];
+        let mut iv = [0u8; 12];
+        OsRng.fill_bytes(&mut key);
+        OsRng.fill_bytes(&mut iv);
+        let ciphertext = attachments::encrypt_gcm(&plain, &key, &iv)?;
+        let hash = attachments::sha256_b64(&ciphertext);
+        (Some(key), Some(iv), ciphertext, Some(hash))
+    } else {
+        (None, None, plain.clone(), None)
+    };
+    let slot = request_upload_slot(
+        client,
+        session,
+        &filename,
+        upload_bytes.len() as u64,
+        &content_type,
+    )
+    .await?;
+    let put_url = slot.put_url.clone();
+    let headers = slot.headers.clone();
+    let content_type_for_task = content_type.clone();
+    tokio::task::spawn_blocking(move || {
+        attachments::http_put(&put_url, &headers, &content_type_for_task, &upload_bytes)
+    })
+    .await
+    .map_err(|e| format!("the upload task failed: {e}"))??;
+    let encryption = match (key.as_ref(), iv.as_ref(), ciphertext_hash.as_ref()) {
+        (Some(key), Some(iv), Some(hash)) => Some(attachments::EncryptionMaterial {
+            key,
+            iv,
+            ciphertext_sha256_b64: hash,
+        }),
+        _ => None,
+    };
+    Ok(attachments::prepared_attachment(
+        &filename,
+        &content_type,
+        &plain,
+        width,
+        height,
+        &slot.get_url,
+        encryption,
+    ))
+}
+
+/// SCE content for an outbound message. The body carries the caption, or the
+/// attachment URL when there is no caption, so body-only clients see a usable
+/// fallback while supporting clients read the file-sharing element.
+fn sce_content(body: &str, attachment: Option<&attachments::PreparedAttachment>) -> String {
+    let Some(att) = attachment else {
+        return attachments::body_xml(body);
+    };
+    let fallback = if body.trim().is_empty() {
+        att.aesgcm_url.as_deref().unwrap_or(&att.url)
+    } else {
+        body
+    };
+    let oob = att.aesgcm_url.as_deref().unwrap_or(&att.url);
+    format!(
+        "{}{}{}",
+        attachments::body_xml(fallback),
+        att.sfs_xml,
+        attachments::oob_xml(oob)
+    )
+}
+
+fn attachment_payloads(
+    attachment: &attachments::PreparedAttachment,
+) -> Result<Vec<Element>, String> {
+    let sfs = Element::from_str(&attachment.sfs_xml)
+        .map_err(|e| format!("cannot build the file-sharing element: {e}"))?;
+    let oob_url = attachment.aesgcm_url.as_deref().unwrap_or(&attachment.url);
+    let oob = Element::from_str(&attachments::oob_xml(oob_url))
+        .map_err(|e| format!("cannot build the OOB element: {e}"))?;
+    Ok(vec![sfs, oob])
+}
+
+async fn send_plaintext_direct_with(
     client: &mut Client,
     peer: &BareJid,
     body: &str,
+    attachment: Option<&attachments::PreparedAttachment>,
 ) -> Result<(), String> {
-    let message =
-        XmppMessage::chat(Some(Jid::from(peer.clone()))).with_body(Lang::new(), body.to_owned());
+    let text = match attachment {
+        Some(att) if body.trim().is_empty() => {
+            att.aesgcm_url.as_deref().unwrap_or(&att.url).to_owned()
+        }
+        _ => body.to_owned(),
+    };
+    let mut message = XmppMessage::chat(Some(Jid::from(peer.clone()))).with_body(Lang::new(), text);
+    if let Some(att) = attachment {
+        message = message.with_payloads(attachment_payloads(att)?);
+    }
     client
         .send_stanza(message.into())
         .await
@@ -508,18 +790,55 @@ async fn send_plaintext_direct(
     Ok(())
 }
 
-async fn send_plaintext_room(
+async fn send_plaintext_direct(
+    client: &mut Client,
+    peer: &BareJid,
+    body: &str,
+) -> Result<(), String> {
+    send_plaintext_direct_with(client, peer, body, None).await
+}
+
+async fn send_plaintext_room_with(
     client: &mut Client,
     room: &BareJid,
     body: &str,
+    attachment: Option<&attachments::PreparedAttachment>,
 ) -> Result<(), String> {
-    let message = XmppMessage::groupchat(Some(Jid::from(room.clone())))
-        .with_body(Lang::new(), body.to_owned());
+    let text = match attachment {
+        Some(att) if body.trim().is_empty() => {
+            att.aesgcm_url.as_deref().unwrap_or(&att.url).to_owned()
+        }
+        _ => body.to_owned(),
+    };
+    let mut message =
+        XmppMessage::groupchat(Some(Jid::from(room.clone()))).with_body(Lang::new(), text);
+    if let Some(att) = attachment {
+        message = message.with_payloads(attachment_payloads(att)?);
+    }
     client
         .send_stanza(message.into())
         .await
         .map_err(|e| format!("cannot send the room message: {e}"))?;
     Ok(())
+}
+
+async fn send_room_plaintext_fallback(
+    client: &mut Client,
+    session: &mut Session,
+    room: &BareJid,
+    body: &str,
+    allow_plaintext: bool,
+    reason: &str,
+    attachment_path: Option<&str>,
+) -> Result<(), String> {
+    if !allow_plaintext {
+        return Err(envelope::plaintext_confirmation(reason));
+    }
+    let prepared = match attachment_path {
+        Some(path) => Some(upload_attachment(client, session, path, false).await?),
+        None => None,
+    };
+    send_plaintext_room_with(client, room, body, prepared.as_ref()).await
 }
 
 fn is_no_device_list(error: &PepError) -> bool {
@@ -585,12 +904,33 @@ async fn bootstrap_peer_oldmemo(
     .map_err(|e| format!("cannot start the OMEMO 0.3 session with {peer}/{device}: {e}"))
 }
 
+fn old_specs<'a>(
+    prespecs: &[(u32, Option<KexCarrierOld>)],
+    peer_str: &'a str,
+    include_kex: bool,
+) -> Vec<(PeerSpecOld<'a>, Box<dyn DhPrivProvider>)> {
+    prespecs
+        .iter()
+        .map(|(device, kex)| {
+            (
+                PeerSpecOld {
+                    jid: peer_str,
+                    device_id: *device,
+                    kex: if include_kex { kex.clone() } else { None },
+                },
+                random_priv_provider(16),
+            )
+        })
+        .collect()
+}
+
 async fn send_direct(
     client: &mut Client,
     session: &mut Session,
     peer: &BareJid,
     body: &str,
     allow_plaintext: bool,
+    attachment_path: Option<&str>,
 ) -> Result<(), String> {
     let peer_str = peer.to_string().to_lowercase();
     let mut reason = format!("{peer} has no OMEMO 2 devices");
@@ -668,6 +1008,10 @@ async fn send_direct(
             }
         }
         if !prespecs.is_empty() {
+            let prepared = match attachment_path {
+                Some(path) => Some(upload_attachment(client, session, path, true).await?),
+                None => None,
+            };
             let specs: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)> = prespecs
                 .iter()
                 .map(|(device, kex)| {
@@ -681,13 +1025,25 @@ async fn send_direct(
                     )
                 })
                 .collect();
-            let encrypted = encrypt_to_peers(
-                &mut session.store,
-                session.own_device_id,
-                &peer_str,
-                body,
-                specs,
-            )
+            let encrypted = match &prepared {
+                Some(att) => {
+                    let content = sce_content(body, Some(att));
+                    encrypt_to_peers_content(
+                        &mut session.store,
+                        session.own_device_id,
+                        &peer_str,
+                        &content,
+                        specs,
+                    )
+                }
+                None => encrypt_to_peers(
+                    &mut session.store,
+                    session.own_device_id,
+                    &peer_str,
+                    body,
+                    specs,
+                ),
+            }
             .map_err(|e| format!("cannot encrypt for {peer}: {e}"))?;
 
             return match caps_for_self(&session.store, session.own_device_id) {
@@ -775,19 +1131,33 @@ async fn send_direct(
             }
         }
         if !prespecs.is_empty() {
-            let specs: Vec<(PeerSpecOld<'_>, Box<dyn DhPrivProvider>)> = prespecs
-                .iter()
-                .map(|(device, kex)| {
-                    (
-                        PeerSpecOld {
-                            jid: peer_str.as_str(),
-                            device_id: *device,
-                            kex: kex.clone(),
-                        },
-                        random_priv_provider(16),
+            if let Some(path) = attachment_path {
+                let prepared = upload_attachment(client, session, path, true).await?;
+                if !body.trim().is_empty() {
+                    let encrypted = encrypt_to_peers_oldmemo(
+                        &mut session.store,
+                        session.own_device_id,
+                        body,
+                        old_specs(&prespecs, &peer_str, true),
                     )
-                })
-                .collect();
+                    .map_err(|e| format!("cannot encrypt for {peer} with OMEMO 0.3: {e}"))?;
+                    send_encrypted_old(client, peer.clone(), &encrypted)
+                        .await
+                        .map_err(|e| format!("cannot send the encrypted message to {peer}: {e}"))?;
+                }
+                let url_body = prepared.aesgcm_url.as_deref().unwrap_or(&prepared.url);
+                let encrypted = encrypt_to_peers_oldmemo(
+                    &mut session.store,
+                    session.own_device_id,
+                    url_body,
+                    old_specs(&prespecs, &peer_str, body.trim().is_empty()),
+                )
+                .map_err(|e| format!("cannot encrypt for {peer} with OMEMO 0.3: {e}"))?;
+                return send_encrypted_old(client, peer.clone(), &encrypted)
+                    .await
+                    .map_err(|e| format!("cannot send the encrypted message to {peer}: {e}"));
+            }
+            let specs = old_specs(&prespecs, &peer_str, true);
             let encrypted =
                 encrypt_to_peers_oldmemo(&mut session.store, session.own_device_id, body, specs)
                     .map_err(|e| format!("cannot encrypt for {peer} with OMEMO 0.3: {e}"))?;
@@ -799,6 +1169,10 @@ async fn send_direct(
     }
 
     if allow_plaintext {
+        if let Some(path) = attachment_path {
+            let prepared = upload_attachment(client, session, path, false).await?;
+            return send_plaintext_direct_with(client, peer, body, Some(&prepared)).await;
+        }
         return send_plaintext_direct(client, peer, body).await;
     }
     Err(envelope::plaintext_confirmation(&reason))
@@ -810,6 +1184,7 @@ async fn send_room(
     room: &BareJid,
     body: &str,
     allow_plaintext: bool,
+    attachment_path: Option<&str>,
 ) -> Result<(), String> {
     let occupants = {
         let muc = session
@@ -832,10 +1207,16 @@ async fn send_room(
     }
     if targets.is_empty() {
         let reason = format!("no occupant of {room} has OMEMO 2 devices");
-        if allow_plaintext {
-            return send_plaintext_room(client, room, body).await;
-        }
-        return Err(envelope::plaintext_confirmation(&reason));
+        return send_room_plaintext_fallback(
+            client,
+            session,
+            room,
+            body,
+            allow_plaintext,
+            &reason,
+            attachment_path,
+        )
+        .await;
     }
 
     struct PreSpec {
@@ -912,12 +1293,22 @@ async fn send_room(
     }
     if prespecs.is_empty() {
         let reason = format!("no occupant of {room} has a usable OMEMO 2 bundle");
-        if allow_plaintext {
-            return send_plaintext_room(client, room, body).await;
-        }
-        return Err(envelope::plaintext_confirmation(&reason));
+        return send_room_plaintext_fallback(
+            client,
+            session,
+            room,
+            body,
+            allow_plaintext,
+            &reason,
+            attachment_path,
+        )
+        .await;
     }
 
+    let prepared = match attachment_path {
+        Some(path) => Some(upload_attachment(client, session, path, true).await?),
+        None => None,
+    };
     let room_str = room.to_string().to_lowercase();
     let specs: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)> = prespecs
         .iter()
@@ -932,13 +1323,25 @@ async fn send_room(
             )
         })
         .collect();
-    let encrypted = encrypt_to_peers(
-        &mut session.store,
-        session.own_device_id,
-        &room_str,
-        body,
-        specs,
-    )
+    let encrypted = match &prepared {
+        Some(att) => {
+            let content = sce_content(body, Some(att));
+            encrypt_to_peers_content(
+                &mut session.store,
+                session.own_device_id,
+                &room_str,
+                &content,
+                specs,
+            )
+        }
+        None => encrypt_to_peers(
+            &mut session.store,
+            session.own_device_id,
+            &room_str,
+            body,
+            specs,
+        ),
+    }
     .map_err(|e| format!("cannot encrypt for {room}: {e}"))?;
 
     let muc = session
@@ -956,13 +1359,6 @@ async fn handle_send(
     params: &Value,
 ) -> Result<Value, String> {
     if params
-        .get("attachments")
-        .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty())
-    {
-        return Err("attachments are not supported in XMPP chats".into());
-    }
-    if params
         .get("viewOnce")
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -977,11 +1373,20 @@ async fn handle_send(
     {
         return Err("editing messages is not supported in XMPP chats".into());
     }
-    let message = params
-        .get("message")
-        .and_then(Value::as_str)
-        .ok_or("the message is missing")?;
-    if message.trim().is_empty() {
+    let raw_attachments = params.get("attachments").and_then(Value::as_array);
+    let mut attachments: Vec<String> = Vec::new();
+    if let Some(items) = raw_attachments {
+        for item in items {
+            let path = item
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or("attachments must be file paths")?;
+            attachments.push(path.to_owned());
+        }
+    }
+    let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+    if message.trim().is_empty() && attachments.is_empty() {
         return Err("the message is empty".into());
     }
     let allow_plaintext = params
@@ -996,7 +1401,14 @@ async fn handle_send(
         .filter(|value| !value.is_empty())
     {
         let room = parse_room(room_raw)?;
-        send_room(client, session, &room, message, allow_plaintext).await?;
+        if attachments.is_empty() {
+            send_room(client, session, &room, message, allow_plaintext, None).await?;
+        } else {
+            for (index, path) in attachments.iter().enumerate() {
+                let text = if index == 0 { message } else { "" };
+                send_room(client, session, &room, text, allow_plaintext, Some(path)).await?;
+            }
+        }
     } else {
         let raw = recipient_param(params).ok_or("no recipient given")?;
         let raw = raw.strip_prefix("xmpp:").unwrap_or(raw);
@@ -1004,7 +1416,14 @@ async fn handle_send(
         let peer: BareJid = peer_str
             .parse()
             .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
-        send_direct(client, session, &peer, message, allow_plaintext).await?;
+        if attachments.is_empty() {
+            send_direct(client, session, &peer, message, allow_plaintext, None).await?;
+        } else {
+            for (index, path) in attachments.iter().enumerate() {
+                let text = if index == 0 { message } else { "" };
+                send_direct(client, session, &peer, text, allow_plaintext, Some(path)).await?;
+            }
+        }
         session
             .contacts
             .insert(envelope::direct_key(&peer_str), peer_str);
@@ -1020,6 +1439,8 @@ async fn handle_rpc(
     let params = &request.params;
     match request.method.as_str() {
         "send" => handle_send(client, session, params).await,
+        "getAttachment" | "downloadAttachment" => handle_get_attachment(session, params).await,
+        "deleteAttachment" => handle_delete_attachment(session, params),
         "joinRoom" | "createRoom" => {
             let raw = param(params, &["roomId", "room", "name"]).ok_or("no room given")?;
             let room = parse_room(raw)?;
@@ -1151,10 +1572,38 @@ async fn handle_rpc(
     }
 }
 
+async fn handle_get_attachment(session: &Session, params: &Value) -> Result<Value, String> {
+    let id = param(params, &["id", "attachmentId"])
+        .ok_or("no attachment id")?
+        .to_owned();
+    let account = session.account.clone();
+    let bytes = tokio::task::spawn_blocking(move || attachments::load_attachment(&account, &id))
+        .await
+        .map_err(|e| format!("the attachment download failed: {e}"))??;
+    Ok(json!({
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes)
+    }))
+}
+
+fn handle_delete_attachment(session: &Session, params: &Value) -> Result<Value, String> {
+    let id = param(params, &["id", "attachmentId"]).ok_or("no attachment id")?;
+    attachments::delete_attachment(&session.account, id)?;
+    Ok(json!({}))
+}
+
 fn plaintext_body(message: &XmppMessage) -> Option<String> {
     message
         .get_best_body(Vec::new())
         .map(|(_, body)| body.clone())
+}
+
+fn plaintext_content_xml(message: &XmppMessage) -> String {
+    let body = plaintext_body(message).unwrap_or_default();
+    let mut content = attachments::body_xml(&body);
+    for payload in &message.payloads {
+        content.push_str(&String::from(payload));
+    }
+    content
 }
 
 async fn decrypt_oldmemo(
@@ -1470,13 +1919,13 @@ async fn handle_direct_message(
             session
                 .contacts
                 .insert(envelope::direct_key(&sender_str), sender_str.clone());
-            session.notify_receive(envelope::Incoming {
-                group: None,
-                sender_nick: sender_str.clone(),
-                sender_key: envelope::direct_key(&sender_str),
-                body: recovered.body,
-                ts_ms: ts,
-            });
+            session.notify_content(
+                None,
+                sender_str.clone(),
+                envelope::direct_key(&sender_str),
+                &recovered.content,
+                ts,
+            );
             Ok(())
         }
         Ok(Some((_, EncryptedAny::Oldmemo(encrypted)))) => {
@@ -1488,27 +1937,28 @@ async fn handle_direct_message(
             session
                 .contacts
                 .insert(envelope::direct_key(&sender_str), sender_str.clone());
-            session.notify_receive(envelope::Incoming {
-                group: None,
-                sender_nick: sender_str.clone(),
-                sender_key: envelope::direct_key(&sender_str),
-                body,
-                ts_ms: envelope::now_ms(),
-            });
+            let content = attachments::body_xml(&body);
+            session.notify_content(
+                None,
+                sender_str.clone(),
+                envelope::direct_key(&sender_str),
+                &content,
+                envelope::now_ms(),
+            );
             Ok(())
         }
         Ok(None) => {
-            let body = plaintext_body(message).unwrap_or_default();
+            let content = plaintext_content_xml(message);
             session
                 .contacts
                 .insert(envelope::direct_key(&sender_str), sender_str.clone());
-            session.notify_receive(envelope::Incoming {
-                group: None,
-                sender_nick: sender_str.clone(),
-                sender_key: envelope::direct_key(&sender_str),
-                body,
-                ts_ms: envelope::now_ms(),
-            });
+            session.notify_content(
+                None,
+                sender_str.clone(),
+                envelope::direct_key(&sender_str),
+                &content,
+                envelope::now_ms(),
+            );
             Ok(())
         }
         Err(e) => Err(format!(
@@ -1640,16 +2090,16 @@ async fn handle_room_message(
                 return Ok(());
             };
             let ts = envelope::timestamp_or_now(Some(&recovered.timestamp));
-            session.notify_receive(envelope::Incoming {
-                group: Some(envelope::Group {
+            session.notify_content(
+                Some(envelope::Group {
                     id: room_str.clone(),
                     name: room_str,
                 }),
-                sender_nick: nick,
+                nick,
                 sender_key,
-                body: recovered.body,
-                ts_ms: ts,
-            });
+                &recovered.content,
+                ts,
+            );
             Ok(())
         }
         Ok(Some((_, EncryptedAny::Oldmemo(encrypted)))) => {
@@ -1663,30 +2113,31 @@ async fn handle_room_message(
             if body.is_empty() {
                 return Ok(());
             }
-            session.notify_receive(envelope::Incoming {
-                group: Some(envelope::Group {
+            let content = attachments::body_xml(&body);
+            session.notify_content(
+                Some(envelope::Group {
                     id: room_str.clone(),
                     name: room_str,
                 }),
-                sender_nick: nick,
+                nick,
                 sender_key,
-                body,
-                ts_ms: envelope::now_ms(),
-            });
+                &content,
+                envelope::now_ms(),
+            );
             Ok(())
         }
         Ok(None) => {
-            let body = plaintext_body(message).unwrap_or_default();
-            session.notify_receive(envelope::Incoming {
-                group: Some(envelope::Group {
+            let content = plaintext_content_xml(message);
+            session.notify_content(
+                Some(envelope::Group {
                     id: room_str.clone(),
                     name: room_str,
                 }),
-                sender_nick: nick,
+                nick,
                 sender_key,
-                body,
-                ts_ms: envelope::now_ms(),
-            });
+                &content,
+                envelope::now_ms(),
+            );
             Ok(())
         }
         Err(e) => Err(format!(
@@ -1803,6 +2254,7 @@ mod tests {
         let store = Store::open_in_memory().expect("store");
         let (out, _rx) = mpsc::unbounded_channel();
         let mut session = Session {
+            account: "bob@example.org".into(),
             own_jid: "bob@example.org".parse().expect("own jid"),
             own_jid_str: "bob@example.org".into(),
             own_device_id: 1,
@@ -1810,6 +2262,7 @@ mod tests {
             rooms: HashMap::new(),
             contacts: HashMap::new(),
             pending_requests: HashMap::new(),
+            upload_service: None,
             out,
         };
         let from: Jid = "alice@example.org/phone".parse().expect("sender jid");

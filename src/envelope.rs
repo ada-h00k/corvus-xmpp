@@ -7,6 +7,7 @@
 //! Direct chat keys are `xmpp:<lower-case bare JID>`; MUC chat keys are
 //! `g:<lower-case room bare JID>`, so the local source keys are `xmpp:...`.
 
+use crate::attachments::IncomingAttachment;
 use serde_json::{json, Value};
 
 /// Error prefix the backend uses when a message can only go out unencrypted.
@@ -39,12 +40,13 @@ pub struct Incoming {
     /// The local conversation key of the author, `xmpp:...`.
     pub sender_key: String,
     pub body: String,
+    pub attachments: Vec<IncomingAttachment>,
     pub ts_ms: i64,
 }
 
 impl Incoming {
     pub fn to_envelope(&self) -> Option<Value> {
-        if self.body.trim().is_empty() {
+        if self.body.trim().is_empty() && self.attachments.is_empty() {
             return None;
         }
         let mut data = json!({
@@ -52,6 +54,28 @@ impl Incoming {
             "message": self.body,
             "expiresInSeconds": 0,
         });
+        if !self.attachments.is_empty() {
+            let items: Vec<Value> = self
+                .attachments
+                .iter()
+                .map(|attachment| {
+                    let mut item = json!({
+                        "id": attachment.id,
+                        "contentType": attachment.content_type,
+                        "filename": attachment.filename,
+                        "size": attachment.size,
+                    });
+                    if attachment.width > 0 {
+                        item["width"] = json!(attachment.width);
+                    }
+                    if attachment.height > 0 {
+                        item["height"] = json!(attachment.height);
+                    }
+                    item
+                })
+                .collect();
+            data["attachments"] = Value::Array(items);
+        }
         if let Some(group) = &self.group {
             data["groupInfo"] = json!({"groupId": group.id, "groupName": group.name});
         }
@@ -107,6 +131,7 @@ mod tests {
             sender_nick: "bob@example.org".into(),
             sender_key: "xmpp:bob@example.org".into(),
             body: "hello".into(),
+            attachments: Vec::new(),
             ts_ms: 1_700_000_000_000,
         }
     }
@@ -145,6 +170,28 @@ mod tests {
         let mut message = incoming();
         message.body = "  ".into();
         assert!(message.to_envelope().is_none());
+    }
+
+    #[test]
+    fn an_attachment_only_message_is_kept() {
+        let mut message = incoming();
+        message.body.clear();
+        message.attachments.push(IncomingAttachment {
+            id: "xmpp-123".into(),
+            content_type: "image/png".into(),
+            filename: "photo.png".into(),
+            size: 1234,
+            width: 640,
+            height: 480,
+        });
+        let envelope = message.to_envelope().expect("a message");
+        let attachment = &envelope["dataMessage"]["attachments"][0];
+        assert_eq!(attachment["id"], json!("xmpp-123"));
+        assert_eq!(attachment["contentType"], json!("image/png"));
+        assert_eq!(attachment["filename"], json!("photo.png"));
+        assert_eq!(attachment["size"], json!(1234));
+        assert_eq!(attachment["width"], json!(640));
+        assert_eq!(attachment["height"], json!(480));
     }
 
     #[test]

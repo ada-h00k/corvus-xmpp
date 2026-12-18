@@ -16,6 +16,7 @@
 //! ```
 
 mod accounts;
+mod attachments;
 mod envelope;
 mod protocol;
 mod xmpp;
@@ -111,11 +112,12 @@ fn describe() -> serde_json::Value {
         "program": NAME,
         "programVersion": VERSION,
         "accounts": accounts::list(),
-        // Only what is really implemented. Attachments, reactions, edits,
-        // deletes, polls, receipts and read markers are absent rather than
+        // Only what is really implemented. Reactions, edits, deletes,
+        // polls, receipts and read markers are absent rather than
         // half-working.
         "capabilities": [
             "text",
+            "attachments",
             "groups",
             "rooms",
             "profiles",
@@ -242,7 +244,7 @@ mod tests {
         let capabilities = described["capabilities"].as_array().expect("a list");
         assert!(capabilities.iter().any(|capability| capability == "text"));
         assert!(capabilities.iter().any(|capability| capability == "omemo"));
-        assert!(!capabilities
+        assert!(capabilities
             .iter()
             .any(|capability| capability == "attachments"));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "corvus-xmpp"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
@@ -12,8 +12,13 @@ name = "corvus-xmpp"
 path = "src/main.rs"
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
+hex = "0.4"
 jid = "0.12"
 # Vendored from https://github.com/Rockheung/omemo-rs at rev
 # 125e8a0ac3817a646ff8981bc4ab7fb182b333fa with an OMEMO 2 associated-data
@@ -25,6 +30,7 @@ omemo-x3dh = { path = "vendor/omemo-rs/crates/omemo-x3dh" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
@@ -34,4 +40,11 @@ tokio = { version = "1", features = [
     "io-util",
     "fs",
 ] }
+ureq = "3"
 xmpp-parsers = "0.22"
+
+# tokio-xmpp 5.0.0 imports std::os::fd in the TLS code without a cfg(unix)
+# guard, which breaks Windows builds. The vendored copy removes that unused
+# import and trait bound.
+[patch.crates-io]
+tokio-xmpp = { path = "vendor/tokio-xmpp" }
