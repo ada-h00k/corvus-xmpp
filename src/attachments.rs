@@ -1,9 +1,10 @@
 //! Attachments for XMPP messages.
 //!
-//! Outbound files are encrypted with AES-256-GCM (XEP-0448), uploaded with
-//! HTTP File Upload (XEP-0363) and announced with Stateless File Sharing
-//! (XEP-0447) inside the OMEMO 2 SCE content. For OMEMO 0.3 and plaintext
-//! fallbacks the `aesgcm://` URL (XEP-0454) travels in the body.
+//! Outbound files use two encrypted uploads: AES-256-CBC-PKCS7 for Stateless
+//! File Sharing (XEP-0447/0448, matching QXmpp/Kaidan) and AES-256-GCM with an
+//! appended tag for the `aesgcm://` URL (XEP-0454, used by Gajim and the
+//! body fallback). Both use HTTP File Upload (XEP-0363) inside OMEMO 2 SCE
+//! content; OMEMO 0.3 and plaintext fallbacks carry only the `aesgcm://` URL.
 //!
 //! Inbound files are recognised from SFS/ESFS, `aesgcm://` URLs (body or OOB)
 //! and the Gajim/Conversations format. Metadata and keys stay in the account
@@ -15,7 +16,7 @@ use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use cbc::cipher::block_padding::Pkcs7;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit};
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -136,6 +137,23 @@ fn verify_sha256(data: &[u8], expected_b64: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Encrypts `plain` with AES-256-CBC and PKCS#7 padding.
+pub fn encrypt_cbc(plain: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != 32 || iv.len() != 16 {
+        return Err("AES-256-CBC needs a 32-byte key and a 16-byte IV".into());
+    }
+    let encryptor = cbc::Encryptor::<aes::Aes256>::new_from_slices(key, iv)
+        .map_err(|e| format!("cannot use the key: {e}"))?;
+    let mut buffer = vec![0u8; plain.len() + 16];
+    buffer[..plain.len()].copy_from_slice(plain);
+    let length = encryptor
+        .encrypt_padded_mut::<Pkcs7>(&mut buffer, plain.len())
+        .map_err(|_| "cannot encrypt the attachment".to_string())?
+        .len();
+    buffer.truncate(length);
+    Ok(buffer)
+}
+
 /// Encrypts `plain` with AES-256-GCM; the 16-byte tag is appended.
 pub fn encrypt_gcm(plain: &[u8], key: &[u8], iv: &[u8]) -> Result<Vec<u8>, String> {
     if key.len() != 32 || iv.len() != 12 {
@@ -176,12 +194,15 @@ pub fn decrypt_payload(
                 .map_err(|_| "cannot decrypt the attachment (wrong key or damaged data)".into())
         }
         CIPHER_AES256_CBC => {
-            if key.len() != 32 || iv.len() != 16 {
+            if key.len() != 32 || (iv.len() != 16 && iv.len() != 32) {
                 return Err("AES-256-CBC needs a 32-byte key and a 16-byte IV".into());
             }
             if data.is_empty() || data.len() % 16 != 0 {
                 return Err("the CBC ciphertext length is invalid".into());
             }
+            // QXmpp generates a 32-byte IV for AES-256-CBC and OpenSSL/QCA
+            // use the first 16 bytes, which is the AES block size.
+            let iv = &iv[..16];
             let decryptor = cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
                 .map_err(|e| format!("cannot use the key: {e}"))?;
             let mut buffer = data.to_vec();
@@ -1096,8 +1117,6 @@ pub fn prepared_attachment(
     let plain_hash = sha256_b64(plain);
     let (sfs_xml, aesgcm_url) = match encryption {
         Some(encryption) => {
-            let aesgcm = aesgcm_url_from(url, encryption.key, encryption.iv)
-                .unwrap_or_else(|_| url.to_owned());
             let xml = build_sfs_xml(
                 &id,
                 filename,
@@ -1107,14 +1126,14 @@ pub fn prepared_attachment(
                 height,
                 &plain_hash,
                 EncryptedSource {
-                    cipher: CIPHER_AES256_GCM,
+                    cipher: encryption.cipher,
                     key: encryption.key,
                     iv: encryption.iv,
                     url,
                     cipher_sha256_b64: encryption.ciphertext_sha256_b64,
                 },
             );
-            (xml, Some(aesgcm))
+            (xml, Some(encryption.aesgcm_url.to_owned()))
         }
         None => {
             let xml = build_plain_sfs_xml(
@@ -1138,9 +1157,11 @@ pub fn prepared_attachment(
 }
 
 pub struct EncryptionMaterial<'a> {
+    pub cipher: &'a str,
     pub key: &'a [u8],
     pub iv: &'a [u8],
     pub ciphertext_sha256_b64: &'a str,
+    pub aesgcm_url: &'a str,
 }
 
 /// Reads file metadata for an outbound attachment path.
@@ -1190,21 +1211,28 @@ mod tests {
     }
 
     #[test]
-    fn cbc_pkcs7_decryption_matches_qxmpp() {
-        use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut};
+    fn cbc_pkcs7_roundtrip_accepts_qxmpp_32_byte_iv() {
         let key = [7u8; 32];
         let iv = [9u8; 16];
         let plain = b"hello cbc attachment";
-        let mut buffer = vec![0u8; plain.len() + 16];
-        buffer[..plain.len()].copy_from_slice(plain);
-        let encryptor = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, &iv).expect("key");
-        let length = encryptor
-            .encrypt_padded_mut::<Pkcs7>(&mut buffer, plain.len())
-            .expect("encrypt")
-            .len();
-        buffer.truncate(length);
+        let ciphertext = encrypt_cbc(plain, &key, &iv).expect("encrypt");
         assert_eq!(
-            decrypt_payload(CIPHER_AES256_CBC, &key, &iv, &buffer).expect("decrypt"),
+            decrypt_payload(CIPHER_AES256_CBC, &key, &iv, &ciphertext).expect("decrypt"),
+            plain
+        );
+        // QXmpp generates a 32-byte IV for AES-256-CBC; OpenSSL/QCA use its
+        // first 16 bytes, so a 32-byte IV must decrypt the same ciphertext.
+        let mut iv32 = [0u8; 32];
+        iv32[..16].copy_from_slice(&iv);
+        iv32[16..].fill(0xA5);
+        assert_eq!(
+            decrypt_payload(CIPHER_AES256_CBC, &key, &iv32, &ciphertext).expect("decrypt"),
+            plain
+        );
+        let mut wrong = iv32;
+        wrong[0] ^= 1;
+        assert_ne!(
+            decrypt_payload(CIPHER_AES256_CBC, &key, &wrong, &ciphertext).expect("decrypt"),
             plain
         );
     }

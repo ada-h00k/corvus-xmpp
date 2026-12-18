@@ -45,11 +45,14 @@ Corvus retry the same send with `allowPlaintext: true`. With
 A per-account setting in Corvus ("Never send unencrypted") suppresses the
 confirmation question and refuses unencrypted sends completely.
 
-Attachments follow the same rule. With OMEMO 2 the file is encrypted with
-AES-256-GCM and a fresh key/IV before upload; the file-sharing element
-(XEP-0447/0448) travels inside the encrypted message. The `aesgcm://` URL
-(XEP-0454) is used inside OMEMO 2 content and as the body in OMEMO 0.3 direct
-chats. Without usable OMEMO devices an attachment is uploaded unencrypted only
+Attachments follow the same rule. With OMEMO 2 the file is uploaded twice as
+ciphertext: AES-256-CBC-PKCS7 for the file-sharing element (XEP-0447/0448,
+which QXmpp/Kaidan expects) and AES-256-GCM with an appended tag for the
+`aesgcm://` URL (XEP-0454, used by Gajim and body-only fallbacks). The
+file-sharing element and OOB URL travel inside the encrypted message. In
+OMEMO 0.3 direct chats the `aesgcm://` URL is the body. Inbound CBC files
+accept a 16-byte or 32-byte IV (QXmpp sends 32 bytes; the first 16 bytes are
+used). Without usable OMEMO devices an attachment is uploaded unencrypted only
 when `allowPlaintext: true` is given; otherwise the backend refuses it with
 `plaintext confirmation required: <reason>`.
 

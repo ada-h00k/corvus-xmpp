@@ -666,13 +666,38 @@ async fn request_upload_slot(
     attachments::parse_slot_xml(&String::from(&payload))
 }
 
-/// Reads, optionally encrypts and uploads one file. Encrypted uploads use
-/// AES-256-GCM with a fresh key and IV; the tag is appended (XEP-0454).
+/// Uploads bytes to one HTTP File Upload slot and returns the GET URL.
+async fn upload_to_slot(
+    client: &mut Client,
+    session: &mut Session,
+    filename: &str,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let slot =
+        request_upload_slot(client, session, filename, bytes.len() as u64, content_type).await?;
+    let put_url = slot.put_url.clone();
+    let headers = slot.headers.clone();
+    let content_type = content_type.to_owned();
+    tokio::task::spawn_blocking(move || {
+        attachments::http_put(&put_url, &headers, &content_type, &bytes)
+    })
+    .await
+    .map_err(|e| format!("the upload task failed: {e}"))??;
+    Ok(slot.get_url)
+}
+
+/// Reads, optionally encrypts and uploads one file.
+///
+/// Encrypted uploads create two ciphertexts: AES-256-CBC-PKCS7 for SFS/ESFS
+/// (QXmpp/Kaidan) and AES-256-GCM with an appended tag for the `aesgcm://`
+/// URL (XEP-0454, used by Gajim and body-only fallbacks).
 async fn upload_attachment(
     client: &mut Client,
     session: &mut Session,
     path: &str,
     encrypted: bool,
+    include_sfs: bool,
 ) -> Result<attachments::PreparedAttachment, String> {
     let (filename, content_type) = attachments::local_file_info(path)?;
     let plain = tokio::fs::read(path)
@@ -689,49 +714,70 @@ async fn upload_attachment(
     } else {
         (0, 0)
     };
-    let (key, iv, upload_bytes, ciphertext_hash) = if encrypted {
-        let mut key = [0u8; 32];
-        let mut iv = [0u8; 12];
-        OsRng.fill_bytes(&mut key);
-        OsRng.fill_bytes(&mut iv);
-        let ciphertext = attachments::encrypt_gcm(&plain, &key, &iv)?;
-        let hash = attachments::sha256_b64(&ciphertext);
-        (Some(key), Some(iv), ciphertext, Some(hash))
-    } else {
-        (None, None, plain.clone(), None)
-    };
-    let slot = request_upload_slot(
-        client,
-        session,
-        &filename,
-        upload_bytes.len() as u64,
-        &content_type,
-    )
-    .await?;
-    let put_url = slot.put_url.clone();
-    let headers = slot.headers.clone();
-    let content_type_for_task = content_type.clone();
-    tokio::task::spawn_blocking(move || {
-        attachments::http_put(&put_url, &headers, &content_type_for_task, &upload_bytes)
-    })
-    .await
-    .map_err(|e| format!("the upload task failed: {e}"))??;
-    let encryption = match (key.as_ref(), iv.as_ref(), ciphertext_hash.as_ref()) {
-        (Some(key), Some(iv), Some(hash)) => Some(attachments::EncryptionMaterial {
-            key,
-            iv,
-            ciphertext_sha256_b64: hash,
-        }),
-        _ => None,
-    };
+    if !encrypted {
+        let url = upload_to_slot(client, session, &filename, &content_type, plain.clone()).await?;
+        return Ok(attachments::prepared_attachment(
+            &filename,
+            &content_type,
+            &plain,
+            width,
+            height,
+            &url,
+            None,
+        ));
+    }
+
+    let mut gcm_key = [0u8; 32];
+    let mut gcm_iv = [0u8; 12];
+    OsRng.fill_bytes(&mut gcm_key);
+    OsRng.fill_bytes(&mut gcm_iv);
+    let gcm = attachments::encrypt_gcm(&plain, &gcm_key, &gcm_iv)?;
+    let gcm_hash = attachments::sha256_b64(&gcm);
+    let gcm_url = upload_to_slot(client, session, &filename, &content_type, gcm).await?;
+    let aesgcm_url = attachments::aesgcm_url_from(&gcm_url, &gcm_key, &gcm_iv)?;
+
+    // OMEMO 0.3 sends only the aesgcm:// URL in the body, so a single GCM
+    // upload is enough.
+    if !include_sfs {
+        return Ok(attachments::prepared_attachment(
+            &filename,
+            &content_type,
+            &plain,
+            width,
+            height,
+            &gcm_url,
+            Some(attachments::EncryptionMaterial {
+                cipher: attachments::CIPHER_AES256_GCM,
+                key: &gcm_key,
+                iv: &gcm_iv,
+                ciphertext_sha256_b64: &gcm_hash,
+                aesgcm_url: &aesgcm_url,
+            }),
+        ));
+    }
+
+    let mut cbc_key = [0u8; 32];
+    let mut cbc_iv = [0u8; 16];
+    OsRng.fill_bytes(&mut cbc_key);
+    OsRng.fill_bytes(&mut cbc_iv);
+    let cbc = attachments::encrypt_cbc(&plain, &cbc_key, &cbc_iv)?;
+    let cbc_hash = attachments::sha256_b64(&cbc);
+    let sfs_url = upload_to_slot(client, session, &filename, &content_type, cbc.clone()).await?;
+
     Ok(attachments::prepared_attachment(
         &filename,
         &content_type,
         &plain,
         width,
         height,
-        &slot.get_url,
-        encryption,
+        &sfs_url,
+        Some(attachments::EncryptionMaterial {
+            cipher: attachments::CIPHER_AES256_CBC,
+            key: &cbc_key,
+            iv: &cbc_iv,
+            ciphertext_sha256_b64: &cbc_hash,
+            aesgcm_url: &aesgcm_url,
+        }),
     ))
 }
 
@@ -835,7 +881,7 @@ async fn send_room_plaintext_fallback(
         return Err(envelope::plaintext_confirmation(reason));
     }
     let prepared = match attachment_path {
-        Some(path) => Some(upload_attachment(client, session, path, false).await?),
+        Some(path) => Some(upload_attachment(client, session, path, false, true).await?),
         None => None,
     };
     send_plaintext_room_with(client, room, body, prepared.as_ref()).await
@@ -1009,7 +1055,7 @@ async fn send_direct(
         }
         if !prespecs.is_empty() {
             let prepared = match attachment_path {
-                Some(path) => Some(upload_attachment(client, session, path, true).await?),
+                Some(path) => Some(upload_attachment(client, session, path, true, true).await?),
                 None => None,
             };
             let specs: Vec<(PeerSpec<'_>, Box<dyn DhPrivProvider>)> = prespecs
@@ -1132,7 +1178,7 @@ async fn send_direct(
         }
         if !prespecs.is_empty() {
             if let Some(path) = attachment_path {
-                let prepared = upload_attachment(client, session, path, true).await?;
+                let prepared = upload_attachment(client, session, path, true, false).await?;
                 if !body.trim().is_empty() {
                     let encrypted = encrypt_to_peers_oldmemo(
                         &mut session.store,
@@ -1170,7 +1216,7 @@ async fn send_direct(
 
     if allow_plaintext {
         if let Some(path) = attachment_path {
-            let prepared = upload_attachment(client, session, path, false).await?;
+            let prepared = upload_attachment(client, session, path, false, true).await?;
             return send_plaintext_direct_with(client, peer, body, Some(&prepared)).await;
         }
         return send_plaintext_direct(client, peer, body).await;
@@ -1306,7 +1352,7 @@ async fn send_room(
     }
 
     let prepared = match attachment_path {
-        Some(path) => Some(upload_attachment(client, session, path, true).await?),
+        Some(path) => Some(upload_attachment(client, session, path, true, true).await?),
         None => None,
     };
     let room_str = room.to_string().to_lowercase();
