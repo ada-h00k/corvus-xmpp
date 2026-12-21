@@ -85,7 +85,7 @@ cargo build --release --locked
 # -> target/release/corvus-xmpp
 ```
 
-Rust 1.85 or newer.
+Rust 1.88 or newer.
 
 The `omemo-rs` crates are vendored under `vendor/omemo-rs` from rev
 `125e8a0ac3817a646ff8981bc4ab7fb182b333fa` with a fix for the OMEMO 2

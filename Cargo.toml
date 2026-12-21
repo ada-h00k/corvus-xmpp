@@ -2,7 +2,7 @@
 name = "corvus-xmpp"
 version = "1.1.3"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "AGPL-3.0-only"
 publish = false
 description = "XMPP backend for Corvus with OMEMO 2 encryption"
@@ -50,7 +50,8 @@ xmpp-parsers = "0.22"
 zeroize = "1"
 
 # tokio-xmpp 5.0.0 imports std::os::fd in the TLS code without a cfg(unix)
-# guard, which breaks Windows builds. The vendored copy removes that unused
-# import and trait bound.
+# guard, which breaks Windows builds, and uses hickory-resolver 0.25 with
+# known DNS vulnerabilities. The vendored copy removes that unused import and
+# trait bound and requires hickory-resolver 0.26.
 [patch.crates-io]
 tokio-xmpp = { path = "vendor/tokio-xmpp" }
