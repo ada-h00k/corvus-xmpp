@@ -74,9 +74,10 @@ need a valid plaintext SHA-256 hash, else they are rejected. A ciphertext
 SHA-256 hash is optional and checked when present. Stored attachment metadata
 is bounded (1000 entries, 32 attachments per message; the oldest entries are
 removed first). The upload slot request of an encrypted attachment uses a
-generic file name (`attachment`) and `application/octet-stream`, so the server
-does not learn the real file name or type; the real values travel inside the
-encrypted message.
+generic file name with the original extension (`attachment.pdf`) and
+`application/octet-stream`, so the server does not learn the full file name or
+type; the real values travel inside the encrypted message. The extension in
+the URL lets clients such as Gajim keep the extension when they save the file.
 
 ## Build
 

@@ -1203,18 +1203,35 @@ async fn upload_to_slot(
     Ok(slot.get_url)
 }
 
+/// Extension of a file name when it is safe for an upload slot name.
+fn upload_extension(filename: &str) -> Option<&str> {
+    let (_, extension) = filename.rsplit_once('.')?;
+    if extension.is_empty()
+        || extension.len() > 16
+        || !extension.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(extension)
+}
+
 /// Metadata sent in the upload slot request. The server must not learn the
-/// file name or content type of an encrypted upload; the real values travel
-/// inside the encrypted message.
+/// full file name or content type of an encrypted upload; the real values
+/// travel inside the encrypted message. Keep the extension in the URL name
+/// because clients such as Gajim derive the saved file name from the URL.
 fn upload_slot_metadata<'a>(
-    filename: &'a str,
+    filename: &str,
     content_type: &'a str,
     encrypted: bool,
-) -> (&'a str, &'a str) {
+) -> (String, &'a str) {
     if encrypted {
-        ("attachment", "application/octet-stream")
+        let slot_name = match upload_extension(filename) {
+            Some(extension) => format!("attachment.{extension}"),
+            None => "attachment".to_owned(),
+        };
+        (slot_name, "application/octet-stream")
     } else {
-        (filename, content_type)
+        (filename.to_owned(), content_type)
     }
 }
 
@@ -1251,7 +1268,7 @@ async fn upload_attachment(
         let url = upload_to_slot(
             client,
             session,
-            slot_filename,
+            &slot_filename,
             slot_content_type,
             plain.clone(),
         )
@@ -1273,7 +1290,7 @@ async fn upload_attachment(
     OsRng.fill_bytes(&mut gcm_iv);
     let gcm = attachments::encrypt_gcm(&plain, &gcm_key, &gcm_iv)?;
     let gcm_hash = attachments::sha256_b64(&gcm);
-    let gcm_url = upload_to_slot(client, session, slot_filename, slot_content_type, gcm).await?;
+    let gcm_url = upload_to_slot(client, session, &slot_filename, slot_content_type, gcm).await?;
     let aesgcm_url = attachments::aesgcm_url_from(&gcm_url, &gcm_key, &gcm_iv)?;
 
     // OMEMO 0.3 sends only the aesgcm:// URL in the body, so a single GCM
@@ -1305,7 +1322,7 @@ async fn upload_attachment(
     let sfs_url = upload_to_slot(
         client,
         session,
-        slot_filename,
+        &slot_filename,
         slot_content_type,
         cbc.clone(),
     )
@@ -4356,11 +4373,19 @@ mod tests {
     fn encrypted_uploads_hide_the_file_metadata_from_the_server() {
         assert_eq!(
             upload_slot_metadata("secret-plan.pdf", "application/pdf", true),
-            ("attachment", "application/octet-stream")
+            ("attachment.pdf".to_owned(), "application/octet-stream")
+        );
+        assert_eq!(
+            upload_slot_metadata("README", "text/plain", true),
+            ("attachment".to_owned(), "application/octet-stream")
+        );
+        assert_eq!(
+            upload_slot_metadata("weird.p@f", "application/octet-stream", true),
+            ("attachment".to_owned(), "application/octet-stream")
         );
         assert_eq!(
             upload_slot_metadata("photo.jpg", "image/jpeg", false),
-            ("photo.jpg", "image/jpeg")
+            ("photo.jpg".to_owned(), "image/jpeg")
         );
     }
 
