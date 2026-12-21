@@ -14,7 +14,10 @@ path = "src/main.rs"
 [dependencies]
 aes = "0.8"
 aes-gcm = "0.10"
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 base64 = "0.22"
+chacha20 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
@@ -44,6 +47,7 @@ tokio = { version = "1", features = [
 ureq = "3"
 url = "2"
 xmpp-parsers = "0.22"
+zeroize = "1"
 
 # tokio-xmpp 5.0.0 imports std::os::fd in the TLS code without a cfg(unix)
 # guard, which breaks Windows builds. The vendored copy removes that unused

@@ -19,6 +19,7 @@ mod accounts;
 mod attachments;
 mod envelope;
 mod protocol;
+mod secrets;
 mod xmpp;
 
 use serde_json::json;
@@ -38,6 +39,9 @@ fn main() {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    // Read Corvus's unlock secret first and remove it from the environment, so
+    // no child process or environment listing can see it.
+    secrets::init();
     let first = args.first().map(String::as_str).unwrap_or("");
     match first {
         "" | "--help" | "-h" => {
@@ -97,6 +101,10 @@ fn help() {
          \n\
          The account directory lives in $XDG_DATA_HOME/corvus-xmpp (falling back to\n\
          $HOME/.local/share/corvus-xmpp). CORVUS_XMPP_DATA_DIR overrides the location.\n\
+         Corvus also passes its keychain/passphrase secret in CORVUS_CLI_SECRET;\n\
+         the saved account configuration (including the password) is then encrypted\n\
+         at rest with the same keyring scheme as corvus-cli.\n\
+         \n\
          Messages are encrypted with OMEMO 2. A message is sent unencrypted only\n\
          after the caller confirmed it with allowPlaintext: true."
     );
@@ -206,7 +214,12 @@ fn login(args: &[String]) -> Result<(), String> {
         server,
         password: Some(password),
     };
-    accounts::save_config(&config)?;
+    if let Err(message) = accounts::save_config(&config) {
+        if !existed {
+            let _ = accounts::remove(&account);
+        }
+        return Err(message);
+    }
     println!("{account}");
     Ok(())
 }

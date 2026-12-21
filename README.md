@@ -65,14 +65,18 @@ SFS payloads are stored with `0600` metadata under the account directory
 them through `getAttachment` / `downloadAttachment`.
 
 Attachment URLs must use `https://` and must not point to local or private
-addresses (loopback, RFC 1918, link-local, multicast, IPv6 unique-local and
+addresses (loopback, RFC 1918, link-local, multicast, IPv6 unique-local,
+site-local, documentation, NAT64, 6to4, Teredo, IPv4-compatible/mapped and
 similar ranges). The same checks apply to upload slots, redirects and OOB
 URLs, and DNS answers are filtered before connecting. Proxies and automatic
 redirects are disabled in the HTTP client. Inbound AES-256-CBC attachments
 need a valid plaintext SHA-256 hash, else they are rejected. A ciphertext
 SHA-256 hash is optional and checked when present. Stored attachment metadata
 is bounded (1000 entries, 32 attachments per message; the oldest entries are
-removed first).
+removed first). The upload slot request of an encrypted attachment uses a
+generic file name (`attachment`) and `application/octet-stream`, so the server
+does not learn the real file name or type; the real values travel inside the
+encrypted message.
 
 ## Build
 
@@ -110,6 +114,17 @@ a shared temporary directory. On non-Unix systems the owner-only ACLs are not
 set by std; use a protected user profile directory. The OMEMO store is
 `omemo.sqlite` in the same directory.
 
+Corvus passes the secret that unlocks its history (the system keychain entry or
+the user's passphrase) to the backend in `CORVUS_CLI_SECRET` (and the replaced
+secret in `CORVUS_CLI_SECRET_PREVIOUS` after a passphrase change). When it is
+set, `config.json` (which holds the XMPP password) is encrypted with the same
+keyring scheme as `corvus-cli`: `<data dir>/keyring.enc` wraps a random master
+key derived from the secret with Argon2id, and `config.json` is an
+XChaCha20-Poly1305 frame whose purpose and account hash are authenticated.
+Without the secret (a manual start from a terminal) the config stays plaintext
+with mode `0600`; a keyring that exists without a secret is a hard error, and
+plaintext configs from older versions are sealed on first use.
+
 `corvus-xmpp logout -a <account>` removes the local account data. It does not
 tell the server to close the session.
 
@@ -133,9 +148,23 @@ tell the server to close the session.
   `getProfile` (returns `name`, `displayName`, `account` and the own avatar as
   base64 `avatar` when one is published), `updateProfile` (`avatar` is a path
   to a PNG image up to 1 MiB; `removeAvatar: true` disables the avatar),
-  `getAvatar`, `listIdentities`, `getAttachment` /
+  `getAvatar`, `listIdentities`, `trust` (`setIdentityTrust`), `getAttachment` /
   `downloadAttachment` (`id`, returns `{"data": "<base64>"}`),
   `deleteAttachment` (`id`)
+- `listIdentities` returns stored OMEMO device fingerprints (`number` is the
+  lower-case bare JID, `uuid` is `xmpp:<jid>`, `fingerprint` is the hex
+  identity key, `trustLevel` is `TRUSTED_UNVERIFIED` or `UNTRUSTED`,
+  `addedTimestamp` is in milliseconds). `safetyNumber` is empty because XMPP
+  has no Signal safety-number format. New devices start in the pending state
+  (`TRUSTED_UNVERIFIED`) and are never marked trusted automatically. `trust`
+  takes `recipient` and either `trustLevel` (`UNTRUSTED` or
+  `TRUSTED_UNVERIFIED`), `untrusted: true` or `trustAllKnownKeys: true`, with
+  optional `deviceId` and `fingerprint` to select one device; an `UNTRUSTED`
+  device is refused for inbound and outbound OMEMO. Incoming key exchanges from
+  a device that was never seen are accepted only when the device id is listed
+  in the sender's published OMEMO device list, and at most 64 device ids are
+  remembered per JID. Roster pushes are accepted only from the account's own
+  bare JID or its server domain.
 - avatars are published with XEP-0084 on the PEP nodes
   `urn:xmpp:avatar:data` and `urn:xmpp:avatar:metadata` (item id is the SHA-1
   hash of the PNG). Servers with `mod_avatar` (ejabberd) mirror this into the
@@ -153,11 +182,6 @@ tell the server to close the session.
   Server components on the own server (such as `pubsub.example.org`) are not
   people: their presence subscriptions are confirmed automatically, their
   roster entries stay hidden, and their messages never create requests
-- `listIdentities` returns stored OMEMO device fingerprints (`number` is the
-  lower-case bare JID, `uuid` is `xmpp:<jid>`, `fingerprint` is the hex
-  identity key, `trustLevel` is `TRUSTED_UNVERIFIED` or `UNTRUSTED`,
-  `addedTimestamp` is in milliseconds). `safetyNumber` is empty because XMPP
-  has no Signal safety-number format
 - unsupported methods return an error
 
 Conversation keys follow the Corvus convention: direct chats are

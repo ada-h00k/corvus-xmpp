@@ -319,13 +319,37 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_public_ipv4(mapped);
     }
-    let first = ip.segments()[0];
+    let segments = ip.segments();
+    let first = segments[0];
     !(ip.is_unspecified()
         || ip.is_loopback()
+        // IPv4-compatible (::/96) and IPv4-translated (::ffff:0:0/96)
+        || (segments[0] == 0
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0
+            && (segments[4] == 0 || (segments[4] == 0xFFFF && segments[5] == 0)))
+        // NAT64 well-known prefix and local-use prefix
+        || (first == 0x0064 && segments[1] == 0xFF9B)
+        // Discard-only prefix 100::/64
+        || (first == 0x0100
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0)
+        // Teredo, benchmarking, ORCHID, documentation
+        || (first == 0x2001
+            && (segments[1] == 0x0000
+                || segments[1] == 0x0002
+                || (segments[1] & 0xFFF0) == 0x0010
+                || (segments[1] & 0xFFF0) == 0x0020
+                || segments[1] == 0x0DB8))
+        // 6to4
+        || first == 0x2002
+        // Unique-local, link-local, site-local, multicast
         || (first & 0xFE00) == 0xFC00
         || (first & 0xFFC0) == 0xFE80
-        || (first & 0xFF00) == 0xFF00
-        || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0DB8))
+        || (first & 0xFFC0) == 0xFEC0
+        || (first & 0xFF00) == 0xFF00)
 }
 
 /// Resolves names with the system resolver and drops every non-public address,
@@ -1716,8 +1740,21 @@ mod tests {
             "https://192.168.1.1/f/a",
             "https://169.254.169.254/latest/meta-data",
             "https://[::1]/f/a",
+            "https://[::]/f/a",
+            "https://[::ffff:127.0.0.1]/f/a",
+            "https://[::192.168.1.1]/f/a",
+            "https://[64:ff9b::a9fe:a9fe]/f/a",
+            "https://[64:ff9b:1::1]/f/a",
+            "https://[100::1]/f/a",
+            "https://[2001::1]/f/a",
+            "https://[2001:2::1]/f/a",
+            "https://[2001:10::1]/f/a",
+            "https://[2001:db8::1]/f/a",
+            "https://[2002:c0a8:101::1]/f/a",
+            "https://[fec0::1]/f/a",
             "https://[fe80::1]/f/a",
             "https://[fc00::1]/f/a",
+            "https://[ff02::1]/f/a",
             "https://user:pass@upload.example.org/f/a",
             "aesgcm://upload.example.org/f/a#0000000000000000000000000000000000000000000000000000000000000000",
         ] {

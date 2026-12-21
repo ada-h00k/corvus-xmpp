@@ -48,6 +48,9 @@ use xmpp_parsers::vcard::VCard;
 const REPLENISH_TARGET: u32 = 100;
 const OPK_REFILL_THRESHOLD: u32 = 50;
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Upper bound of remembered OMEMO device ids per JID. A sender cannot grow the
+/// trust store without limit by sending key exchanges with made-up device ids.
+const MAX_DEVICES_PER_JID: usize = 64;
 
 enum Command {
     Rpc { request: protocol::Request },
@@ -588,6 +591,27 @@ async fn iq_get(client: &mut Client, to: Jid, payload: Element) -> Result<Option
     iq_request(client, Some(to), IqRequest::Get(payload)).await
 }
 
+/// Roster pushes come from the account's own bare JID or from its server
+/// domain. A push from any other sender must be ignored.
+fn is_own_roster_sender(from: Option<&Jid>, own_jid: &BareJid) -> bool {
+    match from {
+        None => true,
+        Some(jid) => {
+            let bare = jid.to_bare();
+            if &bare == own_jid {
+                return true;
+            }
+            // The server domain must be a bare domain JID, not a full JID.
+            jid.try_as_full().is_err()
+                && bare.node().is_none()
+                && bare
+                    .domain()
+                    .to_string()
+                    .eq_ignore_ascii_case(own_jid.domain().as_ref())
+        }
+    }
+}
+
 /// True for a domain-only JID on the account's own server or one of its
 /// subdomains, such as `pubsub.example.org` or `upload.example.org` for
 /// `alice@example.org`. Such JIDs are server components, not people.
@@ -713,6 +737,14 @@ async fn handle_iq(client: &mut Client, session: &mut Session, iq: Iq) -> Result
     } = iq
     {
         if payload.name() == "query" && payload.ns() == ns::ROSTER {
+            if !is_own_roster_sender(from.as_ref(), &session.own_jid) {
+                return Err(format!(
+                    "ignored a roster push from {}",
+                    from.as_ref()
+                        .map(Jid::to_string)
+                        .unwrap_or_else(|| "(no sender)".to_owned())
+                ));
+            }
             let roster = Roster::try_from(payload)
                 .map_err(|e| format!("cannot read the contact list push: {e}"))?;
             if apply_roster(session, &roster) {
@@ -1171,6 +1203,21 @@ async fn upload_to_slot(
     Ok(slot.get_url)
 }
 
+/// Metadata sent in the upload slot request. The server must not learn the
+/// file name or content type of an encrypted upload; the real values travel
+/// inside the encrypted message.
+fn upload_slot_metadata<'a>(
+    filename: &'a str,
+    content_type: &'a str,
+    encrypted: bool,
+) -> (&'a str, &'a str) {
+    if encrypted {
+        ("attachment", "application/octet-stream")
+    } else {
+        (filename, content_type)
+    }
+}
+
 /// Reads, optionally encrypts and uploads one file.
 ///
 /// Encrypted uploads create two ciphertexts: AES-256-CBC-PKCS7 for SFS/ESFS
@@ -1198,8 +1245,17 @@ async fn upload_attachment(
     } else {
         (0, 0)
     };
+    let (slot_filename, slot_content_type) =
+        upload_slot_metadata(&filename, &content_type, encrypted);
     if !encrypted {
-        let url = upload_to_slot(client, session, &filename, &content_type, plain.clone()).await?;
+        let url = upload_to_slot(
+            client,
+            session,
+            slot_filename,
+            slot_content_type,
+            plain.clone(),
+        )
+        .await?;
         return Ok(attachments::prepared_attachment(
             &filename,
             &content_type,
@@ -1217,7 +1273,7 @@ async fn upload_attachment(
     OsRng.fill_bytes(&mut gcm_iv);
     let gcm = attachments::encrypt_gcm(&plain, &gcm_key, &gcm_iv)?;
     let gcm_hash = attachments::sha256_b64(&gcm);
-    let gcm_url = upload_to_slot(client, session, &filename, &content_type, gcm).await?;
+    let gcm_url = upload_to_slot(client, session, slot_filename, slot_content_type, gcm).await?;
     let aesgcm_url = attachments::aesgcm_url_from(&gcm_url, &gcm_key, &gcm_iv)?;
 
     // OMEMO 0.3 sends only the aesgcm:// URL in the body, so a single GCM
@@ -1246,7 +1302,14 @@ async fn upload_attachment(
     OsRng.fill_bytes(&mut cbc_iv);
     let cbc = attachments::encrypt_cbc(&plain, &cbc_key, &cbc_iv)?;
     let cbc_hash = attachments::sha256_b64(&cbc);
-    let sfs_url = upload_to_slot(client, session, &filename, &content_type, cbc.clone()).await?;
+    let sfs_url = upload_to_slot(
+        client,
+        session,
+        slot_filename,
+        slot_content_type,
+        cbc.clone(),
+    )
+    .await?;
 
     Ok(attachments::prepared_attachment(
         &filename,
@@ -1391,14 +1454,98 @@ fn sce_from_matches(from_jid: &str, expected_bare: &str) -> bool {
     }
 }
 
+/// True when a new device id for `peer` may still be recorded.
+fn ensure_device_slot(store: &Store, peer: &str, device: u32) -> Result<(), String> {
+    if store
+        .trusted_device(peer, device)
+        .map_err(|e| format!("cannot read the OMEMO trust state: {e}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let count = store
+        .all_trusted_devices()
+        .map_err(|e| format!("cannot read the known OMEMO devices: {e}"))?
+        .into_iter()
+        .filter(|known| known.bare_jid.eq_ignore_ascii_case(peer))
+        .count();
+    if count >= MAX_DEVICES_PER_JID {
+        return Err(format!(
+            "too many OMEMO devices for {peer} (at most {MAX_DEVICES_PER_JID})"
+        ));
+    }
+    Ok(())
+}
+
+/// A key exchange from a device that was never seen is accepted only when the
+/// sender publishes that device id in its OMEMO device list. This stops
+/// strangers from filling the trust store and consuming prekeys with made-up
+/// device ids.
+async fn verify_kex_device_listed(
+    client: &mut Client,
+    store: &Store,
+    sender_bare: &BareJid,
+    sender_str: &str,
+    device: u32,
+) -> Result<(), String> {
+    if store
+        .trusted_device(sender_str, device)
+        .map_err(|e| format!("cannot read the OMEMO trust state: {e}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    ensure_device_slot(store, sender_str, device)?;
+    let list = fetch_device_list(client, Some(sender_bare.clone()))
+        .await
+        .map_err(|e| format!("cannot fetch the OMEMO device list of {sender_str}: {e}"))?;
+    if !list.devices.iter().any(|entry| entry.id == device) {
+        return Err(format!(
+            "the OMEMO device {sender_str}/{device} is not published in its device list"
+        ));
+    }
+    Ok(())
+}
+
+/// OMEMO 0.3 counterpart of [`verify_kex_device_listed`].
+async fn verify_old_kex_device_listed(
+    client: &mut Client,
+    store: &Store,
+    sender_bare: &BareJid,
+    sender_str: &str,
+    device: u32,
+) -> Result<(), String> {
+    if store
+        .trusted_device(sender_str, device)
+        .map_err(|e| format!("cannot read the OMEMO trust state: {e}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    ensure_device_slot(store, sender_str, device)?;
+    let list = fetch_old_device_list(client, Some(sender_bare.clone()))
+        .await
+        .map_err(|e| format!("cannot fetch the OMEMO 0.3 device list of {sender_str}: {e}"))?;
+    if !list.devices.contains(&device) {
+        return Err(format!(
+            "the OMEMO 0.3 device {sender_str}/{device} is not published in its device list"
+        ));
+    }
+    Ok(())
+}
+
 fn record_outbound_device(
     store: &mut Store,
     peer: &BareJid,
     device: u32,
     ik: &[u8; 32],
 ) -> Result<(), String> {
+    let peer_str = peer.to_string().to_lowercase();
+    ensure_device_slot(store, &peer_str, device)?;
+    // A new device stays pending until the user accepts it. It is never
+    // recorded as trusted on its own.
     let trust = store
-        .record_first_seen(peer.as_str(), device, ik, TrustState::Trusted)
+        .record_first_seen(&peer_str, device, ik, TrustState::Pending)
         .map_err(|e| format!("cannot record the OMEMO device {peer}/{device}: {e}"))?;
     if trust.state == TrustState::Untrusted {
         return Err(format!("the OMEMO device {peer}/{device} is not trusted"));
@@ -2158,6 +2305,7 @@ async fn handle_rpc(
             Ok(json!({}))
         }
         "listIdentities" => list_identities(session, params),
+        "trust" | "setIdentityTrust" => set_identity_trust(session, params),
         "getProfile" => {
             let mut profile = json!({
                 "name": session.own_jid_str,
@@ -2477,6 +2625,10 @@ async fn decrypt_oldmemo(
     let kind = inbound_kind_oldmemo(encrypted, session.own_device_id)
         .map_err(|e| format!("cannot classify an OMEMO 0.3 message: {e}"))?;
     let was_kex = matches!(kind, InboundOldKind::Kex);
+    if was_kex {
+        verify_old_kex_device_listed(client, &session.store, sender, sender_str, sender_device)
+            .await?;
+    }
     let bytes = match kind {
         InboundOldKind::Kex => {
             let bundle = fetch_old_bundle(client, Some(sender.clone()), sender_device)
@@ -2493,7 +2645,7 @@ async fn decrypt_oldmemo(
                 sender_str,
                 sender_device,
                 bundle.identity_key_ed,
-                TrustPolicy::Tofu,
+                TrustPolicy::Manual,
                 random_priv_provider(16),
             )
         }
@@ -2550,6 +2702,7 @@ fn receive_key_only_kex(
     if !key.kex {
         return Err("the OMEMO key is not a key exchange".into());
     }
+    ensure_device_slot(store, sender_jid, sender_device_id)?;
     let (pk_id, spk_id, peer_ik_ed, peer_ek, auth_bytes) =
         omemo_twomemo::parse_key_exchange(&key.data)
             .map_err(|e| format!("cannot parse the OMEMO key exchange: {e}"))?;
@@ -2558,7 +2711,7 @@ fn receive_key_only_kex(
             sender_jid,
             sender_device_id,
             &peer_ik_ed,
-            TrustState::Trusted,
+            TrustState::Pending,
         )
         .map_err(|e| format!("cannot record the OMEMO device: {e}"))?;
     if trust.state == TrustState::Untrusted {
@@ -2740,6 +2893,16 @@ async fn handle_direct_message(
             let kind = inbound_kind(&encrypted, &session.own_jid_str, session.own_device_id)
                 .map_err(|e| format!("cannot classify an OMEMO message from {sender_bare}: {e}"))?;
             let was_kex = matches!(kind, InboundKind::Kex);
+            if was_kex {
+                verify_kex_device_listed(
+                    client,
+                    &session.store,
+                    &sender_bare,
+                    &sender_str,
+                    sender_device,
+                )
+                .await?;
+            }
             let has_payload = encrypted.payload.is_some();
             let recovered = match (kind, has_payload) {
                 (InboundKind::Kex, true) => {
@@ -2751,7 +2914,7 @@ async fn handle_direct_message(
                         &session.own_jid_str,
                         &sender_str,
                         sender_device,
-                        TrustPolicy::Tofu,
+                        TrustPolicy::Manual,
                         random_priv_provider(16),
                     );
                     match first {
@@ -2965,6 +3128,16 @@ async fn handle_room_message(
             let kind = inbound_kind(&encrypted, &session.own_jid_str, session.own_device_id)
                 .map_err(|e| format!("cannot classify an OMEMO room message from {nick}: {e}"))?;
             let was_kex = matches!(kind, InboundKind::Kex);
+            if was_kex {
+                verify_kex_device_listed(
+                    client,
+                    &session.store,
+                    &real_bare,
+                    &real_str,
+                    sender_device,
+                )
+                .await?;
+            }
             let has_payload = encrypted.payload.is_some();
             let recovered = match (kind, has_payload) {
                 (InboundKind::Kex, true) => Some(
@@ -2976,7 +3149,7 @@ async fn handle_room_message(
                         &room_str,
                         &real_str,
                         sender_device,
-                        TrustPolicy::Tofu,
+                        TrustPolicy::Manual,
                         random_priv_provider(16),
                     )
                     .map_err(|e| {
@@ -3170,6 +3343,91 @@ fn list_identities(session: &Session, params: &Value) -> Result<Value, String> {
         }));
     }
     Ok(Value::Array(result))
+}
+
+/// Marks the known OMEMO device(s) of one recipient as trusted or untrusted.
+/// New devices start in `Pending` and never become `Trusted` on their own.
+fn set_identity_trust(session: &mut Session, params: &Value) -> Result<Value, String> {
+    let raw =
+        param(params, &["recipient", "number", "jid", "contact"]).ok_or("no recipient given")?;
+    let raw = raw.strip_prefix("xmpp:").unwrap_or(raw);
+    let jid = accounts::normalize_contact_jid(raw)?;
+    let device_filter = match params.get("deviceId") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => Some(
+            number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("deviceId must be an unsigned 32-bit number")?,
+        ),
+        Some(Value::String(text)) => Some(
+            text.trim()
+                .parse::<u32>()
+                .map_err(|_| "deviceId must be an unsigned 32-bit number")?,
+        ),
+        Some(_) => return Err("deviceId must be an unsigned 32-bit number".into()),
+    };
+    let fingerprint = param(params, &["fingerprint"]).map(|value| {
+        value
+            .trim()
+            .strip_prefix("0x")
+            .unwrap_or(value.trim())
+            .to_ascii_lowercase()
+    });
+    let untrusted = params
+        .get("untrusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let trust_all = params
+        .get("trustAllKnownKeys")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let level = param(params, &["trustLevel"]).map(|value| value.to_ascii_uppercase());
+    let state = if untrusted || level.as_deref() == Some("UNTRUSTED") {
+        TrustState::Untrusted
+    } else if trust_all
+        || matches!(
+            level.as_deref(),
+            Some("TRUSTED" | "TRUSTED_UNVERIFIED" | "TRUSTED_VERIFIED")
+        )
+    {
+        TrustState::Trusted
+    } else {
+        return Err(
+            "trust needs trustLevel (TRUSTED_UNVERIFIED or UNTRUSTED) or trustAllKnownKeys".into(),
+        );
+    };
+    let devices = session
+        .store
+        .all_trusted_devices()
+        .map_err(|e| format!("cannot read the known identities: {e}"))?;
+    let matching: Vec<_> = devices
+        .into_iter()
+        .filter(|device| device.bare_jid.eq_ignore_ascii_case(&jid))
+        .filter(|device| device_filter.is_none_or(|id| device.device_id == id))
+        .filter(|device| {
+            fingerprint
+                .as_deref()
+                .is_none_or(|fp| hex::encode(device.ik_pub).eq_ignore_ascii_case(fp))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err(format!("no known OMEMO device matches {jid}"));
+    }
+    let mut updated = 0usize;
+    for device in matching {
+        if session
+            .store
+            .set_trust(&device.bare_jid, device.device_id, state)
+            .map_err(|e| format!("cannot store the OMEMO trust state: {e}"))?
+        {
+            updated += 1;
+        }
+    }
+    if updated == 0 {
+        return Err(format!("no known OMEMO device matches {jid}"));
+    }
+    Ok(json!({}))
 }
 
 fn contacts_json(session: &Session) -> Value {
@@ -3975,6 +4233,135 @@ mod tests {
         assert_eq!(png_dimensions(&png), Ok((96, 64)));
         assert!(png_dimensions(b"not an image at all, just bytes").is_err());
         assert!(png_dimensions(b"\x89PNG\r\n\x1a\n").is_err());
+    }
+
+    #[test]
+    fn roster_pushes_are_only_accepted_from_the_own_account_or_server() {
+        let own: BareJid = "alice@example.org".parse().expect("own jid");
+        assert!(is_own_roster_sender(None, &own));
+        assert!(is_own_roster_sender(
+            Some(&"alice@example.org".parse::<Jid>().expect("jid")),
+            &own
+        ));
+        assert!(is_own_roster_sender(
+            Some(&"alice@example.org/phone".parse::<Jid>().expect("jid")),
+            &own
+        ));
+        assert!(is_own_roster_sender(
+            Some(&"example.org".parse::<Jid>().expect("jid")),
+            &own
+        ));
+        for other in [
+            "bob@example.org",
+            "mallory@evil.test",
+            "pubsub.example.org",
+            "example.org/other",
+        ] {
+            let jid: Jid = other.parse().expect("jid");
+            assert!(
+                !is_own_roster_sender(Some(&jid), &own),
+                "must reject roster push from {other}"
+            );
+        }
+    }
+
+    fn empty_session_with_store(store: Store) -> Session {
+        let (out, _rx) = mpsc::unbounded_channel();
+        Session {
+            account: "bob@example.org".into(),
+            own_jid: "bob@example.org".parse().expect("own jid"),
+            own_jid_str: "bob@example.org".into(),
+            own_device_id: 1,
+            store,
+            rooms: HashMap::new(),
+            room_names: HashMap::new(),
+            contacts: HashMap::new(),
+            pending_requests: HashMap::new(),
+            upload_service: None,
+            muc_service: None,
+            out,
+        }
+    }
+
+    #[test]
+    fn devices_can_be_marked_untrusted_and_back() {
+        let mut store = Store::open_in_memory().expect("store");
+        store
+            .record_first_seen("alice@example.org", 42, &[0xABu8; 32], TrustState::Pending)
+            .expect("device");
+        let mut session = empty_session_with_store(store);
+        set_identity_trust(
+            &mut session,
+            &json!({"recipient": "alice@example.org", "deviceId": 42, "trustLevel": "UNTRUSTED"}),
+        )
+        .expect("mark untrusted");
+        assert_eq!(
+            session
+                .store
+                .trusted_device("alice@example.org", 42)
+                .expect("trust")
+                .expect("device")
+                .state,
+            TrustState::Untrusted
+        );
+        let listed =
+            list_identities(&session, &json!({"number": "alice@example.org"})).expect("identities");
+        assert_eq!(listed[0]["trustLevel"], json!("UNTRUSTED"));
+        set_identity_trust(
+            &mut session,
+            &json!({"recipient": "alice@example.org", "trustAllKnownKeys": true}),
+        )
+        .expect("mark trusted");
+        assert_eq!(
+            session
+                .store
+                .trusted_device("alice@example.org", 42)
+                .expect("trust")
+                .expect("device")
+                .state,
+            TrustState::Trusted
+        );
+        assert!(set_identity_trust(
+            &mut session,
+            &json!({"recipient": "alice@example.org", "deviceId": 99, "trustLevel": "UNTRUSTED"}),
+        )
+        .is_err());
+        assert!(
+            set_identity_trust(&mut session, &json!({"recipient": "alice@example.org"}),).is_err()
+        );
+    }
+
+    #[test]
+    fn new_device_ids_are_capped_per_jid() {
+        let mut store = Store::open_in_memory().expect("store");
+        for device in 1..=MAX_DEVICES_PER_JID as u32 {
+            store
+                .record_first_seen(
+                    "alice@example.org",
+                    device,
+                    &[0xABu8; 32],
+                    TrustState::Pending,
+                )
+                .expect("device");
+        }
+        assert!(ensure_device_slot(&store, "alice@example.org", 1).is_ok());
+        assert!(
+            ensure_device_slot(&store, "alice@example.org", MAX_DEVICES_PER_JID as u32 + 1)
+                .is_err()
+        );
+        assert!(ensure_device_slot(&store, "bob@example.org", 1).is_ok());
+    }
+
+    #[test]
+    fn encrypted_uploads_hide_the_file_metadata_from_the_server() {
+        assert_eq!(
+            upload_slot_metadata("secret-plan.pdf", "application/pdf", true),
+            ("attachment", "application/octet-stream")
+        );
+        assert_eq!(
+            upload_slot_metadata("photo.jpg", "image/jpeg", false),
+            ("photo.jpg", "image/jpeg")
+        );
     }
 
     #[test]

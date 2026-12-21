@@ -41,6 +41,7 @@ and `corvus-irc` (IRC). Read [README.md](README.md) first.
 | `src/main.rs` | Command line, `--version`, `describe`, `login`, `logout`, dispatch |
 | `src/accounts.rs` | Account config on disk (hashed directory names, 0600/0700, XDG data dir) |
 | `src/protocol.rs` | JSON-RPC line framing and error shape Corvus reads |
+| `src/secrets.rs` | Login data encrypted at rest with `CORVUS_CLI_SECRET` (same keyring scheme as `corvus-cli`) |
 | `src/envelope.rs` | XMPP messages to the `receive` envelope Corvus parses (pure, unit tested) |
 | `src/xmpp.rs` | Connection, OMEMO 2, MUC state, RPC methods, reconnect |
 
@@ -76,5 +77,17 @@ and `corvus-irc` (IRC). Read [README.md](README.md) first.
   OMEMO is not possible; if OMEMO works, it still sends encrypted.
 - `login` must not print anything except the account id on stdout. The password
   comes from `CORVUS_XMPP_PASSWORD`; never log it.
+- Corvus passes its keychain/passphrase secret in `CORVUS_CLI_SECRET` (and the
+  replaced secret in `CORVUS_CLI_SECRET_PREVIOUS`). When it is set, account
+  configurations (including the XMPP password) are sealed with the keyring
+  scheme in `src/secrets.rs`, like `corvus-cli`; do not add plaintext copies of
+  data at rest or a second scheme. Without a secret (manual terminal start)
+  files stay plaintext with `0600`; encrypted data without a secret is a hard
+  error.
+- New OMEMO devices are recorded as `Pending`, never as `Trusted`
+  automatically. The `trust` method lets the user mark a device `Trusted` or
+  `Untrusted`; an `Untrusted` device is refused for inbound and outbound OMEMO.
+  Incoming key exchanges from an unseen device require the device id to be in
+  the sender's published device list, and device ids are capped per JID.
 - Unsupported methods return an error instead of a silent success.
 - Account directory names are hashes; do not put JIDs in file or directory names.
