@@ -52,6 +52,7 @@ zeroize = "1"
 # tokio-xmpp 5.0.0 imports std::os::fd in the TLS code without a cfg(unix)
 # guard, which breaks Windows builds, and uses hickory-resolver 0.25 with
 # known DNS vulnerabilities. The vendored copy removes that unused import and
-# trait bound and requires hickory-resolver 0.26.
+# trait bound, requires hickory-resolver 0.26, and stops the example component
+# from printing its password.
 [patch.crates-io]
 tokio-xmpp = { path = "vendor/tokio-xmpp" }

@@ -27,7 +27,7 @@ async fn main() {
     };
 
     // Component instance
-    println!("{} {} {}", jid, password, server);
+    println!("{} {}", jid, server);
 
     // If you don't need a custom server but default localhost:5347, you can use
     // Component::new() directly
