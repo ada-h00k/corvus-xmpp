@@ -129,6 +129,7 @@ fn describe() -> serde_json::Value {
             "groups",
             "rooms",
             "profiles",
+            "contact_profiles",
             "omemo"
         ]
     })
@@ -262,6 +263,9 @@ mod tests {
         assert!(capabilities
             .iter()
             .any(|capability| capability == "attachments"));
+        assert!(capabilities
+            .iter()
+            .any(|capability| capability == "contact_profiles"));
     }
 
     #[test]

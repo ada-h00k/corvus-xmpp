@@ -2323,6 +2323,7 @@ async fn handle_rpc(
         }
         "listIdentities" => list_identities(session, params),
         "trust" | "setIdentityTrust" => set_identity_trust(session, params),
+        "getContactProfile" => get_contact_profile(client, params).await,
         "getProfile" => {
             let mut profile = json!({
                 "name": session.own_jid_str,
@@ -2562,26 +2563,100 @@ async fn fetch_pep_avatar(
     Ok(Some(data.data))
 }
 
-async fn fetch_vcard_avatar(
-    client: &mut Client,
-    own_jid: &BareJid,
-) -> Result<Option<Vec<u8>>, String> {
+async fn fetch_vcard(client: &mut Client, jid: &BareJid) -> Result<Option<VCard>, String> {
     let query = Element::from_str("<vCard xmlns='vcard-temp'/>")
         .map_err(|e| format!("cannot build the vCard query: {e}"))?;
-    let Some(payload) = iq_request(
-        client,
-        Some(Jid::from(own_jid.clone())),
-        IqRequest::Get(query),
-    )
-    .await?
+    let Some(payload) =
+        iq_request(client, Some(Jid::from(jid.clone())), IqRequest::Get(query)).await?
     else {
         return Ok(None);
     };
     let vcard = VCard::try_from(payload).map_err(|e| format!("cannot read the vCard: {e}"))?;
+    Ok(Some(vcard))
+}
+
+async fn fetch_vcard_avatar(
+    client: &mut Client,
+    own_jid: &BareJid,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(vcard) = fetch_vcard(client, own_jid).await? else {
+        return Ok(None);
+    };
     Ok(vcard
         .photo
         .map(|photo| photo.binval.data)
         .filter(|data| !data.is_empty()))
+}
+
+/// Reads a contact's vCard-temp profile. The vCard fields become the neutral
+/// keys Corvus shows in the profile card; missing fields stay empty.
+fn vcard_text(payloads: &[Element], name: &str) -> Option<String> {
+    payloads
+        .iter()
+        .find(|element| element.name().eq_ignore_ascii_case(name))
+        .map(|element| element.text().trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+fn vcard_child_text(parent: &Element, name: &str) -> Option<String> {
+    parent
+        .children()
+        .find(|child| child.name().eq_ignore_ascii_case(name))
+        .map(|child| child.text().trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+fn vcard_profile_json(jid: &BareJid, vcard: Option<&VCard>) -> Value {
+    let mut name = String::new();
+    let mut about = String::new();
+    if let Some(vcard) = vcard {
+        let payloads = &vcard.payloads;
+        name = vcard_text(payloads, "FN").unwrap_or_default();
+        let nickname = vcard_text(payloads, "NICKNAME").unwrap_or_default();
+        if name.is_empty() {
+            if let Some(structured) = payloads
+                .iter()
+                .find(|element| element.name().eq_ignore_ascii_case("N"))
+            {
+                let given = vcard_child_text(structured, "GIVEN").unwrap_or_default();
+                let family = vcard_child_text(structured, "FAMILY").unwrap_or_default();
+                name = [given, family]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+        if name.is_empty() {
+            name = nickname;
+        }
+        about = vcard_text(payloads, "NOTE")
+            .or_else(|| vcard_text(payloads, "DESC"))
+            .unwrap_or_default();
+    }
+    let jid_text = jid.to_string().to_lowercase();
+    let username = jid_text
+        .split_once('@')
+        .map(|(local, _)| local.to_owned())
+        .unwrap_or_default();
+    json!({
+        "name": name,
+        "username": username,
+        "address": jid_text,
+        "about": about,
+    })
+}
+
+async fn get_contact_profile(client: &mut Client, params: &Value) -> Result<Value, String> {
+    let raw = param(params, &["recipient", "contact", "jid"]).ok_or("no recipient given")?;
+    let raw = raw.trim();
+    let raw = raw.strip_prefix("xmpp:").unwrap_or(raw);
+    let jid_str = accounts::normalize_contact_jid(raw)?;
+    let jid: BareJid = jid_str
+        .parse()
+        .map_err(|e| format!("not a valid Jabber ID {raw:?}: {e}"))?;
+    let vcard = fetch_vcard(client, &jid).await?;
+    Ok(vcard_profile_json(&jid, vcard.as_ref()))
 }
 
 async fn fetch_own_avatar(
@@ -4405,5 +4480,39 @@ mod tests {
         assert_eq!(info.type_, "image/png");
         assert_eq!(info.id.to_hex(), hash);
         assert_eq!(info.url, None);
+    }
+
+    #[test]
+    fn vcard_profile_reads_name_and_note() {
+        let xml = "<vCard xmlns='vcard-temp'><FN>Alice Example</FN><NICKNAME>ali</NICKNAME><NOTE>Hello there</NOTE></vCard>";
+        let element = Element::from_str(xml).expect("vCard element");
+        let vcard = VCard::try_from(element).expect("vCard");
+        let jid: BareJid = "alice@example.org".parse().expect("jid");
+        let profile = vcard_profile_json(&jid, Some(&vcard));
+        assert_eq!(profile["name"], json!("Alice Example"));
+        assert_eq!(profile["username"], json!("alice"));
+        assert_eq!(profile["address"], json!("alice@example.org"));
+        assert_eq!(profile["about"], json!("Hello there"));
+    }
+
+    #[test]
+    fn vcard_profile_falls_back_to_structured_name_and_description() {
+        let xml = "<vCard xmlns='vcard-temp'><N><GIVEN>Bob</GIVEN><FAMILY>Builder</FAMILY></N><DESC>Busy</DESC></vCard>";
+        let element = Element::from_str(xml).expect("vCard element");
+        let vcard = VCard::try_from(element).expect("vCard");
+        let jid: BareJid = "bob@example.org".parse().expect("jid");
+        let profile = vcard_profile_json(&jid, Some(&vcard));
+        assert_eq!(profile["name"], json!("Bob Builder"));
+        assert_eq!(profile["about"], json!("Busy"));
+    }
+
+    #[test]
+    fn missing_vcard_keeps_the_jid_as_address_and_username() {
+        let jid: BareJid = "carol@example.org".parse().expect("jid");
+        let profile = vcard_profile_json(&jid, None);
+        assert_eq!(profile["name"], json!(""));
+        assert_eq!(profile["username"], json!("carol"));
+        assert_eq!(profile["address"], json!("carol@example.org"));
+        assert_eq!(profile["about"], json!(""));
     }
 }

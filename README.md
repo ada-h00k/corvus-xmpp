@@ -8,7 +8,7 @@ the same JSON-RPC line protocol it uses for `corvus-cli` (Signal),
 One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 `jsonRpc` process per account.
 
-## What works in 1.1
+## What works in 1.2
 
 | Area | State |
 | --- | --- |
@@ -23,6 +23,7 @@ One account is one bare Jabber ID (`alice@example.org`). Corvus runs one
 | Plaintext send only with explicit permission | yes |
 | Reconnect with backoff and re-join of rooms | yes |
 | Own profile avatar (XEP-0084 PEP, vCard photo as fallback) | yes |
+| Contact profile from vCard-temp (name and note) | yes |
 | Reactions, edits, receipts, typing, polls | no |
 | History from before the backend was started | no |
 
@@ -149,7 +150,9 @@ tell the server to close the session.
   `getProfile` (returns `name`, `displayName`, `account` and the own avatar as
   base64 `avatar` when one is published), `updateProfile` (`avatar` is a path
   to a PNG image up to 1 MiB; `removeAvatar: true` disables the avatar),
-  `getAvatar`, `listIdentities`, `trust` (`setIdentityTrust`), `getAttachment` /
+  `getContactProfile` (reads the vCard-temp of a bare JID given as `recipient`
+  and returns `name`, `username`, `address` and `about`), `getAvatar`,
+  `listIdentities`, `trust` (`setIdentityTrust`), `getAttachment` /
   `downloadAttachment` (`id`, returns `{"data": "<base64>"}`),
   `deleteAttachment` (`id`)
 - `listIdentities` returns stored OMEMO device fingerprints (`number` is the
