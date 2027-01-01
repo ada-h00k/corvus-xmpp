@@ -14,7 +14,7 @@ on:
       tag:
         description: Release tag that receives the files
         required: true
-        default: v1.0.0
+        default: v1.2.1
 
 permissions:
   contents: read
@@ -31,6 +31,11 @@ jobs:
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: corvus-xmpp-linux-x86_64
+            file: corvus-xmpp
+          - name: Linux aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: corvus-xmpp-linux-aarch64
             file: corvus-xmpp
           - name: Windows x86_64
             runner: windows-2022
@@ -54,6 +59,15 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+
+      # aws-lc-sys and bundled SQLite build C code; the arm64 image may lack these tools.
+      - name: Install Linux build dependencies (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes build-essential cmake clang libclang-dev pkg-config
 
       - name: Set up MSVC
         if: runner.os == 'Windows'
@@ -140,6 +154,11 @@ jobs:
           cp artifacts/corvus-xmpp-linux-x86_64/corvus-xmpp stage/linux/corvus-xmpp
           chmod 755 stage/linux/corvus-xmpp
           tar -C stage/linux -czf "dist/corvus-xmpp-${version}-linux-x86_64.tar.gz" corvus-xmpp
+
+          mkdir -p stage/linux-aarch64
+          cp artifacts/corvus-xmpp-linux-aarch64/corvus-xmpp stage/linux-aarch64/corvus-xmpp
+          chmod 755 stage/linux-aarch64/corvus-xmpp
+          tar -C stage/linux-aarch64 -czf "dist/corvus-xmpp-${version}-linux-aarch64.tar.gz" corvus-xmpp
 
           mkdir -p stage/macos
           cp artifacts/corvus-xmpp-macos-arm64/corvus-xmpp stage/macos/corvus-xmpp
